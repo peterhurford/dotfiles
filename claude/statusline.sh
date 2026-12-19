@@ -1,17 +1,15 @@
 #!/bin/bash
 # Claude Code statusline, e.g.
-#   headquarters @a4 #22f2 <master>: "Title" (O5.5 @ 95k/1M | 7d 47%/62%)  -COMMIT-
+#   headquarters #22f2 <master>: "Title" (O5.5 @ 95k/1M | 7d 47%/62%)  -COMMIT-
 #
 # Built for several Claude sessions running against the same repo at once:
 #
 #   ⑂        this is a linked worktree, not the main checkout
-#   @a4      the peer name other sessions message it by (headquarters-a4),
-#            from the session registry ~/.claude/sessions/<pid>.json; shortened
-#            to its suffix when the rest is just this directory's name
-#   #22f2    the first 4 hex of the session id (its transcript); with @a4, the
-#            session name token_spend.py --session-label prints
+#   #22f2    the first 4 hex of the session id (its transcript); with the
+#            title, the label token_spend.py --session-label prints (#22f2 · title)
 #   <branch> which branch it is on; dropped when it repeats the directory name
-#   title    the session's own name, the fastest way to tell them apart
+#   title    the session's own name (the one other sessions message it by),
+#            the fastest way to tell them apart
 #   O5.5     the model, initial + version (F5.1, S5.5, H5.5)
 #   95k/1M   how deep the session is: the context the NEXT request will
 #            re-read (current_usage summed) over the window.
@@ -44,30 +42,19 @@ name=$(basename "$dir")
 sid=$(field '.session_id' 'session_id')
 id=""
 [ -n "$sid" ] && id=" #${sid:0:4}"
-# Peer name: the registry entry whose sessionId is this session's.
-if [ -n "$sid" ]; then
-  peer=$(jq -r --arg s "$sid" 'select(.sessionId == $s) | .name // empty' ~/.claude/sessions/*.json 2>/dev/null | head -1)
-  slug=$(printf '%s' "$name" | tr '_' '-')
-  case "$peer" in
-    "") ;;
-    "$slug"-*) id=" @${peer#"$slug"-}${id}" ;;
-    *) id=" @${peer}${id}" ;;
-  esac
-fi
 
 title=$(field '.session_name' 'session_name')
 
-# tmux window name: `Topic (@a4 #22f2)`, the title's first whole words (at
-# most 18 chars, a trailing "and"/"of"/... dropped) and then the session's name
-# as token_spend.py --session-label gives it; ~/.tmux.conf adds `5: ` and ` |`.
+# tmux window name: `Topic #22f2`, the title's first whole words (at most 18
+# chars, a trailing "and"/"of"/... dropped) and the session's 4 hex;
+# ~/.tmux.conf adds `5: ` and ` |`.
 # Renamed only on change, since the status line redraws constantly.
 if [ -n "$TMUX_PANE" ] && [ -n "$sid" ]; then
   wid="#${sid:0:4}"
-  [ -n "$peer" ] && wid="@${peer#"$slug"-} ${wid}"
   wtitle=$(printf '%s' "$title" | awk '{o=""; for(i=1;i<=NF;i++){t=(o==""?$i:o" "$i); if(length(t)>18)break; o=t}; if(o=="" && NF)o=substr($1,1,18)
     n=split(o,w," "); while(n>1 && tolower(w[n])~/^(and|or|the|of|for|to|with|a|an|in|on)$/)n--;
     r=w[1]; for(i=2;i<=n;i++)r=r" "w[i]; print r}')
-  wname="${wtitle:+$wtitle }(${wid})"
+  wname="${wtitle:+$wtitle }${wid}"
   sock=${TMUX%%,*}; case $sock in /*) ;; *) sock=$HOME/$sock ;; esac
   cur=$(tmux -S "$sock" display -p -t "$TMUX_PANE" '#W' 2>/dev/null)
   [ "$cur" != "$wname" ] && tmux -S "$sock" rename-window -t "$TMUX_PANE" "$wname" >/dev/null 2>&1
