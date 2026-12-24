@@ -1,6 +1,6 @@
 #!/bin/bash
 # Claude Code statusline, e.g.
-#   headquarters #22f2 <master>: "Title" (O5.5 @ 95k/1M | 7d 47%/62%)  -COMMIT-
+#   headquarters #22f2 <master>: "Title" (O5.5 95k 47/62%)  -COMMIT-
 #
 # Built for several Claude sessions running against the same repo at once:
 #
@@ -11,8 +11,8 @@
 #   title    the session's own name (the one other sessions message it by),
 #            the fastest way to tell them apart
 #   O5.5     the model, initial + version (F5.1, S5.5, H5.5)
-#   95k/1M   how deep the session is: the context the NEXT request will
-#            re-read (current_usage summed) over the window.
+#   95k      how deep the session is: the context the NEXT request will
+#            re-read (current_usage summed); a window under 1M is shown (95k/200k).
 #            At 200k+ the context reads !!200k: past that, /handoff and restart
 #            beats riding the session on (cache reads are the bill).
 #
@@ -78,12 +78,11 @@ win=$(field '.context_window.context_window_size' 'context_window_size')
 if [ "${ctx:-0}" -gt 0 ] 2>/dev/null; then
   k=$((ctx / 1000))
   w=""
-  if [ "${win:-0}" -ge 1000000 ] 2>/dev/null; then w="/1M"
-  elif [ "${win:-0}" -gt 0 ] 2>/dev/null; then w="/$((win / 1000))k"; fi
+  if [ "${win:-0}" -gt 0 ] && [ "$win" -lt 1000000 ]; then w="/$((win / 1000))k"; fi
   if [ "$k" -ge 200 ]; then depth="!!${k}k${w}"; else depth="${k}k${w}"; fi
 fi
 
-# Weekly budget pace: 7d 42%/57% is usage over share of the week elapsed,
+# Weekly budget pace: 42/57% is usage over share of the week elapsed,
 # elapsed derived from rate_limits.seven_day.resets_at (epoch s). Usage ahead
 # of the clock reads !!. Absent until the session's first API response.
 pace=$(printf '%s' "$input" | jq -r --argjson now "$(date +%s)" '
@@ -92,9 +91,9 @@ pace=$(printf '%s' "$input" | jq -r --argjson now "$(date +%s)" '
   | (100 - ((.resets_at - $now) / 6048)) as $el
   | (if $el < 0 then 0 elif $el > 100 then 100 else $el end | floor) as $e
   | (.used_percentage | floor) as $u
-  | (if $u > $e then "!!" else "" end) + "7d \($u)%/\($e)%"' 2>/dev/null)
-[ -n "$pace" ] && depth="${depth:+$depth | }${pace}"
-# The 5-hour limit, shown only from 50% used: `7d 76%/76% · 5h 62%`.
+  | (if $u > $e then "!!" else "" end) + "\($u)/\($e)%"' 2>/dev/null)
+[ -n "$pace" ] && depth="${depth:+$depth }${pace}"
+# The 5-hour limit, shown only from 50% used: `76/76% · 5h 62%`.
 five=$(printf '%s' "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty | floor | select(. >= 50) | "5h \(.)%"' 2>/dev/null)
 [ -n "$five" ] && depth="${depth:+$depth · }${five}"
 
@@ -140,8 +139,8 @@ if [ -n "$tp" ] && [ -r "$tp" ]; then
     | [.[] | select(. == 1)] | length' 2>/dev/null)
   [ "${running:-0}" -gt 0 ] && tasks="  -AWAIT-"
 fi
-# `(O5.5 @ 95k/1M | 7d 47%/62%)`; empty parts drop out.
-paren="${model}${model:+${depth:+ @ }}${depth}"
+# `(O5.5 95k 47/62%)`; empty parts drop out.
+paren="${model}${model:+${depth:+ }}${depth}"
 [ -n "$paren" ] && paren=" (${paren})"
 
 if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

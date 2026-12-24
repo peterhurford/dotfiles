@@ -96,10 +96,10 @@ zsh
 `claude/statusline.sh` renders, for example:
 
 ```
-headquarters · master · #a42e49 · Nudges.py judge refactor and ... · O5.5 · 113k/1M · 7d 10%/23% · -COMMIT-
+headquarters #a42e <master>: "Nudges.py judge refactor and ..." (O5.5 113k 10/23%)  -COMMIT-
 ```
 
-Directory (`⑂` prefix in a linked worktree), branch, session-id prefix, session title, model (initial + version: O5.5, S5.5, H5.5, F5.1), context in use over the window (`⚠` at 150k+), and weekly usage over the share of the week elapsed (`⚠` when ahead). It ends with at most one marker:
+Directory (`⑂` prefix in a linked worktree), session-id prefix, branch, session title, model (initial + version: O5.5, S5.5, H5.5, F5.1), context in use (`!!` at 200k+; a window under 1M is shown, `95k/200k`), and weekly usage over the share of the week elapsed (`!!` when ahead). It ends with at most one marker:
 
 - `-AWAIT-` a background shell or agent this session launched is still running
 - `-COMMIT-` uncommitted files
