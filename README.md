@@ -84,6 +84,7 @@ ln -sf ~/dev/dotfiles/claude/statusline.sh ~/.claude/statusline.sh
 # then in ~/.claude/settings.json: "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}
 mkdir -p ~/.local/bin
 ln -sf ~/dev/dotfiles/bin/cpu-slots ~/.local/bin/cpu-slots  # machine-wide CPU pool for heavy jobs; cpu-slots --help
+ln -sf ~/dev/dotfiles/bin/mem-cap ~/.local/bin/mem-cap  # one memory-heavy job at a time, killed past its cap; mem-cap --help
 
 ## Initialize
 tmux

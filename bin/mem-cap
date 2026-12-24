@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Run a memory-heavy command so it cannot take the whole Mac down.
+
+  mem-cap [--gb G] -- CMD ARG...   run CMD, killed if it and everything it started pass G GB (default 10)
+  mem-cap --status                 who holds the turn, and how much memory is free
+  mem-cap --selftest
+
+One heavy job runs at a time across every repo and session; the rest queue. While
+a job runs, its whole process tree is measured 4 times a second,
+compressed memory included, and killed (exit 137) if it passes G or if the Mac's free memory drops
+under 10%. G is limited to half the Mac's memory. Anything CMD leaves running is killed when it ends.
+
+With cpu-slots, put mem-cap outside so a job waiting its turn holds no cores:
+  mem-cap --gb 10 -- cpu-slots --slots 4 -- CMD
+A mem-cap inside another runs at once, under the outer cap. SIGKILL on mem-cap itself leaves CMD
+running without a cap; use SIGTERM or Ctrl-C.
+"""
+import ctypes, fcntl, os, signal, subprocess, sys, tempfile, time
+
+DIR = os.path.expanduser(os.environ.get("MEM_CAP_DIR", "~/.cache/mem-cap"))
+FLOOR_FREE, POLL = 10, 0.25
+GB = 1e9
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Usage(ctypes.Structure):  # rusage_info_v0 in <sys/resource.h>
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+        "user", "system", "idle_wakeups", "interrupt_wakeups", "pageins", "wired", "resident", "footprint", "start", "exit")]
+
+
+def sysctl(name):
+    v, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
+    if libc.sysctlbyname(name.encode(), ctypes.byref(v), ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), name)
+    return v.value
+
+
+def free_percent():
+    return sysctl("kern.memorystatus_level")
+
+
+def usage(pid):
+    """(start time, bytes) of a process, or None once it is gone. The start time tells a reused pid apart."""
+    u = Usage()
+    return None if libc.proc_pid_rusage(pid, 0, ctypes.byref(u)) else (u.start, u.footprint)
+
+
+def children(pid):
+    buf = (ctypes.c_int * 4096)()
+    n = libc.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
+    return [p for p in buf[:max(0, min(n, 4096))] if p > 0]
+
+
+class Tree:
+    """A process and everything it started. Members stay members after their parent exits."""
+
+    def __init__(self, pid):
+        self.root, self.seen = pid, {}
+
+    def scan(self):
+        total, todo, done = 0, [self.root, *self.seen], set()
+        while todo:
+            pid = todo.pop()
+            if pid in done:
+                continue
+            done.add(pid)
+            u = usage(pid)
+            if u is None or self.seen.get(pid, u[0]) != u[0]:
+                self.seen.pop(pid, None)
+                continue
+            self.seen[pid] = u[0]
+            total += u[1]
+            todo += children(pid)
+        return total
+
+    def kill(self, proc):
+        for _ in range(40):  # again until empty: a dying parent may have just started another child
+            self.scan()
+            for pid in list(self.seen):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.seen.pop(pid, None)
+            proc.poll()
+            if not self.seen:
+                return
+            time.sleep(0.05)
+
+
+def say(text):
+    print(f"mem-cap: {text}", file=sys.stderr, flush=True)
+
+
+def take_turn(label):
+    os.makedirs(DIR, exist_ok=True)
+    f = open(os.path.join(DIR, "turn"), "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        say(f"waiting for another heavy job to finish: {f.read().strip()}")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0); f.truncate(); f.write(f"pid {os.getpid()} {label[:150]}\n"); f.flush()
+    return f
+
+
+def run(cmd, gb):
+    def stop(sig, _):
+        raise SystemExit(128 + sig)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, stop)
+    turn = take_turn(" ".join(cmd))  # held until this process ends
+    proc = subprocess.Popen(cmd, env=dict(os.environ, MEM_CAP_HELD=str(gb)))
+    tree, peak = Tree(proc.pid), 0
+    try:
+        while proc.poll() is None:
+            used, free = tree.scan(), free_percent()
+            peak = max(peak, used)
+            if used > gb * GB or free < FLOOR_FREE:
+                why = f"it reached {used / GB:.1f} GB, over its {gb:g} GB cap" if used > gb * GB else f"the Mac was down to {free}% free memory (this job had {used / GB:.1f} GB)"
+                tree.kill(proc)
+                say(f"killed the job: {why}")
+                return 137
+            try:
+                proc.wait(POLL)
+            except subprocess.TimeoutExpired:
+                pass
+        say(f"peak {peak / GB:.1f} GB of {gb:g} GB")
+        return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    finally:
+        tree.kill(proc)
+        turn.close()
+
+
+def status():
+    os.makedirs(DIR, exist_ok=True)
+    with open(os.path.join(DIR, "turn"), "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            print("turn: free")
+        except BlockingIOError:
+            f.seek(0)
+            print("turn: held by", f.read().strip())
+    print(f"memory: {free_percent()}% free of {sysctl('hw.memsize') / GB:.0f} GB")
+
+
+def selftest():
+    me, py = os.path.realpath(sys.argv[0]), sys.executable
+    hog = "import time; x=bytearray(int({mb}e6)); x[::4096]=b'1'*len(x[::4096]); time.sleep({s})"
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if k != "MEM_CAP_HELD"} | {"MEM_CAP_DIR": d}
+
+        def go(gb, *cmd, **kw):
+            return subprocess.run([me, "--gb", str(gb), "--", *cmd], env=env | kw, capture_output=True, text=True, timeout=30)
+
+        def alive(mark):
+            return subprocess.run(["pgrep", "-f", mark], capture_output=True).returncode == 0
+        assert go(1, "sh", "-c", "exit 7").returncode == 7
+        assert go(1, py, "-c", hog.format(mb=100, s=0.6)).returncode == 0
+        r = go(0.4, py, "-c", hog.format(mb=700, s=20))
+        assert r.returncode == 137 and "over its 0.4 GB cap" in r.stderr, r
+        # Four workers, each under the cap, together over it: all of them must die.
+        mark = f"memcaptest{os.getpid()}"
+        workers = f"import subprocess,sys\np=[subprocess.Popen([sys.executable,'-c',{hog.format(mb=200, s=20)!r},'{mark}']) for _ in range(4)]\n[x.wait() for x in p]"
+        r = go(0.5, py, "-c", workers)
+        assert r.returncode == 137 and not alive(mark), r
+        # A helper left behind is killed, though its parent is gone.
+        go(1, "sh", "-c", f"{py} -c 'import time; time.sleep(20)' {mark}left & sleep 1")
+        assert not alive(mark + "left")
+        # SIGTERM on mem-cap takes the job with it.
+        p = subprocess.Popen([me, "--", py, "-c", "import time; time.sleep(20)", mark + "term"], env=env, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        assert alive(mark + "term")
+        # One at a time: a second job waits for the first, and one inside a job does not.
+        q = subprocess.Popen([me, "--", "true"], env=env, stderr=subprocess.DEVNULL)
+        assert go(1, "true", MEM_CAP_HELD="1").returncode == 0
+        time.sleep(1)
+        assert q.poll() is None
+        p.terminate()
+        assert p.wait(10) == 143 and q.wait(10) == 0
+        assert not subprocess.run(["pgrep", "-f", f"time.sleep.20. {mark}term"], capture_output=True).stdout
+        assert go(9999, "true").returncode != 0
+    print("mem-cap: selftest ok")
+
+
+def main():
+    a = sys.argv[1:]
+    i = a.index("--") if "--" in a else len(a)
+    opts, cmd = a[:i], a[i + 1:]
+    if opts == ["--selftest"]:
+        return selftest()
+    if opts == ["--status"]:
+        return status()
+    if not cmd or opts and (len(opts) != 2 or opts[0] != "--gb"):
+        sys.exit(__doc__)
+    gb = float(opts[1]) if opts else 10
+    top = sysctl("hw.memsize") / GB / 2
+    if not 0 < gb <= top:
+        sys.exit(f"mem-cap: --gb must be above 0 and at most {top:.0f}, half this Mac's memory")
+    if "MEM_CAP_HELD" in os.environ:
+        os.execvp(cmd[0], cmd)
+    sys.exit(run(cmd, gb))
+
+
+if __name__ == "__main__":
+    main()
