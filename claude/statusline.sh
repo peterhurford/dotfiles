@@ -21,6 +21,9 @@
 #   -AWAIT-  whether a background shell or agent this session
 #            launched or resumed is still running (a launch ID in the transcript with no
 #            task-notification, TaskStop or user stop for it yet; the payload has no task field).
+#   OK to close  this session is finished, saved and has nothing open for Peter
+#            (headquarters tools/close_ok.py decides; anything unknown prints nothing).
+#            It replaces -COMMIT- and -PUSH-, which would then be another session's work.
 #
 #
 # Outside a git repo, prints the directory, id and title.
@@ -139,12 +142,23 @@ if [ -n "$tp" ] && [ -r "$tp" ]; then
     | [.[] | select(. == 1)] | length' 2>/dev/null)
   [ "${running:-0}" -gt 0 ] && tasks="  -AWAIT-"
 fi
+# Asked only when the newest message ended a turn, so a mid-turn redraw pays one tail.
+okc=""
+CLOSE_OK="${CLOSE_OK:-$HOME/dev/headquarters/tools/close_ok.py}"
+if [ -z "$tasks" ] && [ -n "$tp" ] && [ -r "$tp" ] && [ -r "$CLOSE_OK" ]; then
+  case $(tail -n 12 "$tp" 2>/dev/null |
+         grep -oE '"subtype":"turn_duration"|"stop_reason":"[a-z_]+"|"type":"user"' | tail -1) in
+    *turn_duration*|*end_turn*)
+      [ "$(printf '%s' "$input" | python3 "$CLOSE_OK" --statusline 2>/dev/null)" = "OK to close" ] &&
+        okc="  OK to close" ;;
+  esac
+fi
 # `(O5.5 95k 47/62%)`; empty parts drop out.
 paren="${model}${model:+${depth:+ }}${depth}"
 [ -n "$paren" ] && paren=" (${paren})"
 
 if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  printf '%s%s:%s%s%s' "$name" "$id" "$title" "$paren" "$tasks"
+  printf '%s%s:%s%s%s%s' "$name" "$id" "$title" "$paren" "$tasks" "$okc"
   exit 0
 fi
 
@@ -168,12 +182,13 @@ if [ -z "$dirty" ]; then
 fi
 # Running work will likely change the tree further; commit once it lands.
 [ -n "$tasks" ] && dirty=""
+[ -n "$okc" ] && dirty=""
 
 # Branch is dropped when it only repeats the worktree directory name, which
 # is the usual case for `.claude/worktrees/<x>` on branch `<x>` -- printing
 # both costs half the bar and says nothing.
 if [ "$branch" = "$name" ] || [ "$branch" = "worktree-$name" ]; then
-  printf '%s%s%s:%s%s%s%s' "$mark" "$name" "$id" "$title" "$paren" "$tasks" "$dirty"
+  printf '%s%s%s:%s%s%s%s%s' "$mark" "$name" "$id" "$title" "$paren" "$tasks" "$dirty" "$okc"
 else
-  printf '%s%s%s <%s>:%s%s%s%s' "$mark" "$name" "$id" "$branch" "$title" "$paren" "$tasks" "$dirty"
+  printf '%s%s%s <%s>:%s%s%s%s%s' "$mark" "$name" "$id" "$branch" "$title" "$paren" "$tasks" "$dirty" "$okc"
 fi
