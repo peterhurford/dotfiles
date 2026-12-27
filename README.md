@@ -86,6 +86,9 @@ mkdir -p ~/.local/bin
 ln -sf ~/dev/dotfiles/bin/job ~/.local/bin/job  # heavy jobs share the cores and memory, and are killed past their cap; job --help
 ln -sf ~/dev/dotfiles/bin/cpu-slots ~/.local/bin/cpu-slots  # old names: they only say to use job
 ln -sf ~/dev/dotfiles/bin/mem-cap ~/.local/bin/mem-cap
+ln -sf ~/dev/dotfiles/bin/sidecar ~/.local/bin/sidecar  # a Claude session for one job in its own window, in the same project; sidecar --help
+mkdir -p ~/.claude/skills
+ln -sfn ~/dev/dotfiles/claude/skills/sidecar ~/.claude/skills/sidecar
 
 ## Initialize
 tmux

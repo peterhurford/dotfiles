@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Open a Claude session on one job in its own tmux window, in the project it belongs to.
+
+  sidecar BRIEF [--title T] [--dir DIR]   start one; BRIEF is a Markdown file, the new session's only context
+  sidecar --selftest
+
+It starts in DIR, by default the main checkout of the repo you are in (a linked worktree counts as its repo), or the current folder outside
+git, so that project's CLAUDE.md loads. The window joins your tmux session in the background. BRIEF is copied to
+~/.local/state/sidecar, since a scratchpad does not outlive a reboot. It then waits up to 60 seconds for the session to
+register, and prints the window number and session tag, and the folder the session really started in.
+
+Peter works in the window himself, so it is a normal session: it asks him before anything that needs his permission.
+headquarters launches through tools/specialists.py --sidecar, which adds /now's topics and send guard and loads this file for the rest:
+`command`, `slug` and `open_window` are written only here. Run directly there, this refuses.
+"""
+import argparse, datetime, json, os, pathlib, re, shlex, shutil, subprocess, sys, time
+
+HOME = pathlib.Path.home()
+KEEP = HOME / ".local/state/sidecar"
+LIVE = HOME / ".claude/sessions"
+
+
+def tmux(*a, run=subprocess.run):
+    sock = os.environ.get("TMUX", "").split(",")[0] or str(HOME / "default")
+    return run(["tmux", "-S", sock, *a], capture_output=True, text=True, timeout=20)
+
+
+def project(here):
+    """The main checkout of the repo `here` is in, or `here` itself outside git."""
+    r = subprocess.run(["git", "-C", str(here), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True)
+    common = pathlib.Path(r.stdout.strip()) if r.returncode == 0 else None
+    return common.parent if common and common.name == ".git" else pathlib.Path(here).resolve()
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-") or "sidecar"
+
+
+def prompt(brief):
+    return (f"You are a sidecar: a session Peter asked another session to open for one job. Read {brief} first, in full; it is your brief. "
+            "This project's CLAUDE.md applies. Work with Peter directly in this window, and tell him here when the job is done or blocked.")
+
+
+def command(text, role=None):
+    """What a window runs: Peter's `c` in auto mode, without the API key, and without oh-my-zsh's update question, which would hang it.
+    ROLE is headquarters' $HQ_WINDOW_ROLE; without one, an inherited role is cleared."""
+    return shlex.join(["env", "-u", "ANTHROPIC_API_KEY", *([] if role else ["-u", "HQ_WINDOW_ROLE"]), "DISABLE_AUTO_UPDATE=true", "DISABLE_UPDATE_PROMPT=true",
+                       *([f"HQ_WINDOW_ROLE={role}"] if role else []), "zsh", "-ic", 'c --permission-mode auto "$1"', "zsh", text])
+
+
+def open_window(name, where, text, role=None, run=subprocess.run):
+    """Open a background window in the caller's tmux session, in folder WHERE, on opening prompt TEXT. Returns (its @ID, None) or (None, why not)."""
+    pane = os.environ.get("TMUX_PANE")
+    at = tmux("display-message", "-p", "-t", pane, "#{session_name}", run=run) if pane else None
+    session = at.stdout.strip() if at and at.returncode == 0 else ""
+    r = tmux("new-window", "-d", *(["-t", session + ":"] if session else []), "-P", "-F", "#{window_id}", "-c", str(where), "-n", f"{name} sidecar", command(text, role), run=run)
+    window = r.stdout.strip()
+    return (window, None) if r.returncode == 0 and window else (None, r.stderr.strip() or "tmux gave no window")
+
+
+def registered(window, live=LIVE):
+    """The live session in a tmux window, from Claude Code's registry, or None."""
+    for f in live.glob("*.json"):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue  # being written
+        if isinstance(s, dict) and re.search(rf"{window}\b", str(s.get("tmux") or "")):
+            return s
+    return None
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("brief", nargs="?", type=pathlib.Path)
+    p.add_argument("--title")
+    p.add_argument("--dir", type=pathlib.Path)
+    p.add_argument("--selftest", action="store_true")
+    a = p.parse_args()
+    if a.selftest:
+        return selftest()
+    if not a.brief or not a.brief.is_file():
+        sys.exit(f"sidecar: no brief at {a.brief}")
+    where = a.dir.expanduser().resolve() if a.dir else project(pathlib.Path.cwd())
+    if not where.is_dir():
+        sys.exit(f"sidecar: no folder {where}")
+    if (project(where) / "tools/specialists.py").exists():
+        sys.exit("sidecar: this is headquarters: use python3 tools/specialists.py --sidecar BRIEF, as .claude/commands/sidecar.md says")
+    name = slug(a.title or a.brief.stem)
+    KEEP.mkdir(parents=True, exist_ok=True)
+    kept = KEEP / f"{datetime.datetime.now():%Y-%m-%d-%H%M%S}-{slug(where.name)}-{name}.md"
+    shutil.copyfile(a.brief, kept)
+    window, why = open_window(name, where, prompt(kept))
+    if not window:
+        sys.exit(f"sidecar: no window opened: {why}")
+    index, _, session = tmux("display-message", "-p", "-t", window, "#{window_index} #{session_name}").stdout.strip().partition(" ")
+    end = time.time() + 60
+    while not (s := registered(window)) and time.time() < end:
+        time.sleep(1)
+    if not s:
+        sys.exit(f"sidecar: window #{index} in tmux {session} opened, but no Claude session registered in it within 60 seconds; look at it")
+    print(f"{name}: window #{index} in tmux {session}, session #{s['sessionId'][:4]}, in {s.get('cwd')}, brief {kept}")
+    if pathlib.Path(s.get("cwd") or "/").resolve() != where:
+        sys.exit(f"sidecar: it started in {s.get('cwd')}, not {where}")
+
+
+def selftest():
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        t = pathlib.Path(t).resolve()
+        git = lambda *a: subprocess.run(["git", "-C", str(t / "repo"), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+        (t / "repo/sub").mkdir(parents=True)
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        git("worktree", "add", "-q", str(t / "repo/.claude/worktrees/w"))
+        assert project(t / "repo/sub") == t / "repo", "a subfolder is its repo"
+        assert project(t / "repo/.claude/worktrees/w") == t / "repo", "a worktree is its main checkout"
+        assert project(t) == t, "outside git, the folder itself"
+        (t / "1.json").write_text('{"tmux": "6:@11.%4", "sessionId": "abcd"}')
+        (t / "2.json").write_text("{")
+        assert registered("@11", t)["sessionId"] == "abcd" and registered("@1", t) is None, "window @1 is not window @11"
+    assert slug("Fix: Orgs & People!") == "fix-orgs-people"
+    words = shlex.split(command("it's \"$HOME\" `x`"))
+    assert words[-1] == "it's \"$HOME\" `x`" and "ANTHROPIC_API_KEY" in words, "the prompt reaches Claude unexpanded"
+    assert "HQ_WINDOW_ROLE=sidecar:a:occupied" in shlex.split(command("x", "sidecar:a:occupied")) and "HQ_WINDOW_ROLE" in words, "a role is set, or cleared"
+    calls = []
+    def fake(argv, **_):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "@7" if "new-window" in argv else "6", "")
+    assert open_window("a", "/p", "x", run=fake) == ("@7", None) and calls[-1][calls[-1].index("-c") + 1] == "/p", "the window opens in the project"
+    assert open_window("a", "/p", "x", run=lambda argv, **_: subprocess.CompletedProcess(argv, 1, "", "no server")) == (None, "no server")
+    print("sidecar: ok")
+
+
+if __name__ == "__main__":
+    main()
