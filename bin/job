@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Run a heavy command with a share of this Mac's cores and memory, so sessions don't overrun it together.
+
+  job [--cores K] [--gb G] [--bg] -- CMD ARG...   run CMD once K cores (default 1) and its memory are free
+  job --hold [--cores K] [--bg]                   hold K cores until stdin closes
+  job --status                                    who holds what, and how much memory is free
+  job --selftest
+
+Pools: N cores (all but 2) and M GB (42% of the Mac's memory), in ~/.cache/job. Each core or GB is a lock file, held with flock, so it frees itself when its holder dies. A request
+waits until all it asked for is free. --bg (sweeps, searches) may use only the first N - 2 cores, at most
+2N / 3 per request, and runs CMD under nice 10, so 2 cores stay free for foreground work.
+
+Memory: CMD and everything it started are measured 4 times a second, compressed memory included, and
+killed (exit 137) past G GB, or when the Mac's free memory drops under 10%. Without --gb the limit is
+4 GB, and only 1 GB per core (at most 4) is booked, so small jobs still run side by side. Anything
+CMD leaves running is killed when it ends.
+
+CMD finds what it holds in $JOB_CORES and $JOB_GB; size the worker pool from the first. A job started inside a job runs
+under the outer one's limits, and is refused if it asks for more memory than that.
+
+--hold is for a script that sizes its own pool: spawn it with stdin as a pipe, read one line
+`granted K`, keep the pipe open while working. It books no memory, and only warns once the script
+that spawned it passes 4 GB. SIGKILL on job itself leaves CMD running without a limit; use SIGTERM.
+"""
+import ctypes, fcntl, math, os, select, signal, subprocess, sys, tempfile, time
+
+GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, 4
+DIR = os.path.expanduser(os.environ.get("JOB_DIR", "~/.cache/job"))
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Usage(ctypes.Structure):  # rusage_info_v0 in <sys/resource.h>
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+        "user", "system", "idle_wakeups", "interrupt_wakeups", "pageins", "wired", "resident", "footprint", "start", "exit")]
+
+
+def sysctl(name):
+    v, size = ctypes.c_uint64(0), ctypes.c_size_t(8)
+    if libc.sysctlbyname(name.encode(), ctypes.byref(v), ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), name)
+    return v.value
+
+
+def free_percent():
+    return int(os.environ.get("JOB_TEST_FREE") or sysctl("kern.memorystatus_level"))
+
+
+def usage(pid):
+    """(start time, bytes) of a process, or None once it is gone. The start time tells a reused pid apart."""
+    u = Usage()
+    return None if libc.proc_pid_rusage(pid, 0, ctypes.byref(u)) else (u.start, u.footprint)
+
+
+def children(pid):
+    buf = (ctypes.c_int * 4096)()
+    n = libc.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
+    return [p for p in buf[:max(0, min(n, 4096))] if p > 0]
+
+
+class Tree:
+    """A process and everything it started. Members stay members after their parent exits."""
+
+    def __init__(self, pid):
+        self.root, self.seen = pid, {}
+
+    def scan(self):
+        total, todo, done = 0, [self.root, *self.seen], set()
+        while todo:
+            pid = todo.pop()
+            if pid in done:
+                continue
+            done.add(pid)
+            u = usage(pid)
+            if u is None or self.seen.get(pid, u[0]) != u[0]:
+                self.seen.pop(pid, None)
+                continue
+            self.seen[pid] = u[0]
+            total += u[1]
+            todo += children(pid)
+        return total
+
+    def kill(self, proc):
+        for _ in range(40):  # again until empty: a dying parent may have just started another child
+            self.scan()
+            for pid in list(self.seen):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.seen.pop(pid, None)
+            proc.poll()
+            if not self.seen:
+                return
+            time.sleep(0.05)
+
+
+def say(text):
+    print(f"job: {text}", file=sys.stderr, flush=True)
+
+
+class Pool:
+    """Units of cores or GB, one lock file each."""
+
+    def __init__(self, unit, size):
+        self.dir, self.size, self.unit = os.path.join(DIR, unit), size, unit
+        os.makedirs(self.dir, exist_ok=True)
+
+    def grab(self, want, usable, held, owner):
+        for i in range(usable):
+            path = os.path.join(self.dir, str(i))
+            if len(held) == want:
+                return
+            if any(h.name == path for h in held):
+                continue
+            f = open(path, "a+")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            f.seek(0); f.truncate(); f.write(f"{owner}\n"); f.flush()
+            held.append(f)
+
+    def take(self, want, usable=None, owner=None, quiet=False):
+        """Block until `want` units are held; returns the open files (closing releases them).
+
+        First try for all at once. Failing that, join the queue (one waiter at a time) and keep
+        each unit as it frees: only the queue head holds a partial set, so two waiters can't
+        deadlock, and a big request isn't starved by small ones."""
+        usable, owner, held = usable or self.size, owner or os.getpid(), []
+        self.grab(want, usable, held, owner)
+        if len(held) == want:
+            return held
+        for f in held:
+            f.close()
+        held = []
+        if not quiet:
+            say(f"waiting for {want} of {usable} {self.unit} (job --status)")
+        with open(os.path.join(self.dir, "queue"), "a") as queue:
+            fcntl.flock(queue, fcntl.LOCK_EX)
+            while True:
+                self.grab(want, usable, held, owner)
+                if len(held) == want:
+                    return held
+                time.sleep(1)
+
+    def holders(self):
+        """{pid: units held}"""
+        out = {}
+        for i in range(self.size):
+            with open(os.path.join(self.dir, str(i)), "a+") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    f.seek(0)
+                    pid = int(f.read().strip() or 0)
+                    out[pid] = out.get(pid, 0) + 1
+        return out
+
+
+def cores():
+    return Pool("cores", int(os.environ.get("JOB_POOL_CORES") or max(2, (os.cpu_count() or 4) - 2)))
+
+
+def memory():
+    return Pool("GB", int(os.environ.get("JOB_POOL_GB") or sysctl("hw.memsize") / GB * 0.42))
+
+
+def take_cores(k, bg, **kw):
+    pool = cores()
+    n = pool.size
+    usable = n - 2 if bg and n > 2 else n
+    return pool.take(max(1, min(k, usable, 2 * n // 3 if bg else n)), usable, **kw)
+
+
+def run(cmd, env, nice, gb, booked):
+    """Run cmd, watching the memory of everything it starts."""
+    def stop(sig, _):
+        raise SystemExit(128 + sig)
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, stop)
+    proc = subprocess.Popen(cmd, env=env, preexec_fn=(lambda: os.nice(10)) if nice else None)
+    tree, peak, low = Tree(proc.pid), 0, 0
+    try:
+        while proc.poll() is None:
+            used, free = tree.scan(), free_percent()
+            peak = max(peak, used)
+            low = low + 1 if free < FLOOR_FREE else 0
+            why = None
+            if used > gb * GB:
+                why = f"it reached {used / GB:.1f} GB, over its {gb:g} GB cap. If it needs more: job --gb N -- CMD"
+            elif low and (used > booked * GB or low * POLL > 2):  # jobs past what they booked go first
+                why = f"the Mac was down to {free}% free memory (this job had {used / GB:.1f} GB)"
+            if why:
+                tree.kill(proc)
+                say(f"killed the job: {why}")
+                return 137
+            try:
+                proc.wait(POLL)
+            except subprocess.TimeoutExpired:
+                pass
+        if peak > GB / 2:
+            say(f"peak {peak / GB:.1f} GB of {gb:g} GB")
+        return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    except SystemExit:
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        proc.terminate()  # a moment to clean up before the kill below
+        try:
+            proc.wait(3)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        tree.kill(proc)
+
+
+def hold(granted, owner):
+    print(f"granted {granted}", flush=True)
+    tree, warned = Tree(owner), False
+    while True:
+        if select.select([sys.stdin], [], [], 2)[0]:
+            if not os.read(0, 4096):
+                return
+        elif not warned and tree.scan() > DEFAULT_GB * GB:
+            warned = True
+            say(f"pid {owner} and its workers passed {DEFAULT_GB} GB with no memory booked; run it under job --gb N")
+
+
+def status():
+    c, m = cores(), memory()
+    held = {p.unit: p.holders() for p in (c, m)}
+    print(f"cores: {sum(held['cores'].values())} of {c.size} held")
+    print(f"memory: {sum(held['GB'].values())} of {m.size} GB booked, {free_percent()}% of the Mac's {sysctl('hw.memsize') / GB:.0f} GB free")
+    for pid in sorted(held["cores"] | held["GB"]):
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        print(f"  pid {pid}: {held['cores'].get(pid, 0)} cores, {held['GB'].get(pid, 0)} GB booked, using {Tree(pid).scan() / GB:.1f} GB: {cmd[:110]}")
+
+
+def main():
+    name, a = os.path.basename(sys.argv[0]), sys.argv[1:]
+    if name in ("cpu-slots", "mem-cap"):  # old branches run with no cap at all when these are missing
+        sys.exit(f"{name} was replaced by job: job --cores K --gb G -- CMD (job --help)")
+    i = a.index("--") if "--" in a else len(a)
+    opts, cmd = a[:i], a[i + 1:]
+    flags, values = set(), {}
+    while opts:
+        o = opts.pop(0)
+        if o in ("--cores", "--gb") and opts:
+            try:
+                values[o] = (int if o == "--cores" else float)(opts.pop(0))
+            except ValueError:
+                sys.exit(f"job: {o} needs a number")
+        elif o in ("--bg", "--hold", "--status", "--selftest"):
+            flags.add(o)
+        else:
+            sys.exit(__doc__)
+    if "--selftest" in flags:
+        return selftest()
+    if "--status" in flags:
+        return status()
+    if bool(cmd) == ("--hold" in flags):
+        sys.exit(__doc__)
+    bg, env = "--bg" in flags, dict(os.environ)
+    have_cores, have_gb = env.get("JOB_CORES"), float(env.get("JOB_GB", 0))
+    k, gb, top = values.get("--cores", 1), values.get("--gb"), memory().size
+    if "--hold" in flags:
+        held = [] if have_cores else take_cores(k, bg, owner=os.getppid())
+        return hold(have_cores or len(held), os.getppid())
+    if gb is not None and not 0 < gb <= (have_gb or top):
+        sys.exit(f"job: --gb {gb:g} is more than the {have_gb:g} GB of the job this runs inside; put --gb on the outer one" if 0 < have_gb < gb
+                 else f"job: --gb must be above 0 and at most {top}")
+    # Memory before cores, everywhere: whoever waits for memory holds no cores, so the two queues can't deadlock.
+    booked, held = 0, []
+    if not have_gb:
+        booked = math.ceil(gb) if gb else min(DEFAULT_GB, max(1, k), top)
+        held += memory().take(booked)
+        env["JOB_GB"] = f"{gb or min(DEFAULT_GB, top):g}"
+    if not have_cores:
+        taken = take_cores(k, bg)
+        held += taken
+        env["JOB_CORES"] = str(len(taken))
+    if not held:
+        os.execvpe(cmd[0], cmd, env)
+    sys.exit(run(cmd, env, bg and not have_cores, float(env["JOB_GB"]), booked or have_gb))
+
+
+def selftest():
+    signal.alarm(90)  # a wedged wait fails the test instead of hanging it
+    here, py = os.path.dirname(os.path.abspath(sys.argv[0])), sys.executable
+    hog = "import time; x=bytearray(int({mb}e6)); x[::4096]=b'1'*len(x[::4096]); time.sleep({s})"
+    nap = "import time; time.sleep(20)"
+    with tempfile.TemporaryDirectory() as d:
+        base = {k: v for k, v in os.environ.items() if k not in ("JOB_CORES", "JOB_GB")}
+        base |= {"JOB_DIR": d, "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8"}
+
+        def start(name, *args, **env):
+            return subprocess.Popen([f"{here}/{name}", *args], env=base | env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def go(name, *args, **env):
+            p = start(name, *args, **env)
+            out, err = p.communicate(timeout=30)
+            return p.returncode, out.strip(), err
+
+        def alive(mark):
+            return len(subprocess.run(["pgrep", "-f", mark], capture_output=True).stdout.split())
+
+        def until(test):
+            end = time.time() + 10
+            while not test():
+                assert time.time() < end
+                time.sleep(0.05)
+
+        def booked():
+            out = go("job", "--status")[1].split("\n")
+            return int(out[0].split()[1]), int(out[1].split()[1])
+        show = ["sh", "-c", "echo $JOB_CORES/$JOB_GB"]
+        job = f"{here}/job"
+        # What a command is given, and that nesting keeps the outer grant.
+        assert go("job", "--", *show)[1] == "1/4"
+        assert go("job", "--cores", "3", "--gb", "6", "--", job, "--cores", "4", "--gb", "2", "--", *show)[1] == "3/6"
+        assert go("job", "--gb", "6", "--", "env", "-u", "JOB_CORES", job, "--cores", "2", "--", *show)[1] == "2/6"
+        code, _, err = go("job", "--", job, "--gb", "6", "--", "true")
+        assert code and "outer one" in err, err
+        assert go("job", "--cores", "9", "--", *show)[1] == "4/4"  # capped at the pool
+        assert go("job", "--bg", "--cores", "9", "--", py, "-c", "import os; print(os.environ['JOB_CORES'], os.nice(0))")[1] == f"2 {min(20, os.nice(0) + 10)}"
+        assert go("job", "--gb", "9", "--", "true")[0] and go("job", "--gb", "x", "--", "true")[0]
+        for old in ("cpu-slots", "mem-cap"):
+            code, _, err = go(old, "--", "true")
+            assert code and "replaced by job" in err, err
+        assert go("job", "--", "sh", "-c", "exit 7")[0] == 7
+        # Past the limit, one process or several workers together: all of them die.
+        code, _, err = go("job", "--gb", "0.4", "--", py, "-c", hog.format(mb=700, s=20))
+        assert code == 137 and "over its 0.4 GB cap" in err, err
+        mark = f"jobtest{os.getpid()}"
+        workers = f"import subprocess,sys\np=[subprocess.Popen([sys.executable,'-c',{hog.format(mb=200, s=20)!r},'{mark}']) for _ in range(4)]\n[x.wait() for x in p]"
+        assert go("job", "--gb", "0.5", "--", py, "-c", workers)[0] == 137 and not alive(mark)
+        assert go("job", "--gb", "1", "--", py, "-c", hog.format(mb=100, s=0.6))[0] == 0
+        # Low on memory: a job past what it booked dies at once, one within it after 2 seconds.
+        for mb, soon in ((1300, True), (50, False)):
+            t = time.time()
+            assert go("job", "--", py, "-c", hog.format(mb=mb, s=20), JOB_TEST_FREE="5")[0] == 137
+            assert (time.time() - t < 2) == soon, (mb, time.time() - t)
+        # A helper left behind is killed, though its parent is gone; SIGTERM takes the job with it.
+        go("job", "--", "sh", "-c", f"{py} -c '{nap}' {mark}left & sleep 1")
+        assert not alive(mark + "left")
+        p = start("job", "--", py, "-c", nap, mark + "term")
+        until(lambda: alive(mark + "term") == 2)  # job itself and its command
+        p.terminate()
+        assert p.wait(10) == 143 and not alive(mark + "term")
+        # Pools: small jobs share, a second big one waits, and a waiting one holds no cores.
+        a = start("job", "--cores", "2", "--gb", "6", "--", "sleep", "20")
+        until(lambda: booked() == (2, 6))
+        assert go("job", "--cores", "2", "--", "true")[0] == 0
+        b = start("job", "--cores", "2", "--gb", "6", "--", "true")
+        time.sleep(1.5)
+        assert b.poll() is None and booked()[0] == 2
+        a.terminate()
+        assert b.wait(10) == 0
+        # --hold: grants cores and no memory, frees them when stdin closes.
+        h = start("job", "--hold", "--cores", "3")
+        assert h.stdout.readline() == "granted 3\n" and booked() == (3, 0)
+        w = start("job", "--cores", "4", "--", "true")
+        time.sleep(1.5)
+        assert w.poll() is None
+        h.stdin.close()
+        assert h.wait(10) == 0 and w.wait(10) == 0 and booked() == (0, 0)
+    print("job: selftest ok")
+
+
+if __name__ == "__main__":
+    main()
