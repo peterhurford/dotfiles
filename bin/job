@@ -7,7 +7,8 @@
   job --selftest
 
 Pools: N cores (all but 2) and M GB (42% of the Mac's memory), in ~/.cache/job. Each core or GB is a lock file, held with flock, so it frees itself when its holder dies. A request
-waits until all it asked for is free. --bg (sweeps, searches) may use only the first N - 2 cores, at most
+waits until all it asked for is free, and for memory goes behind anyone already waiting. Cores can be
+taken past the queue, so a waiting --bg job never blocks foreground work. --bg (sweeps, searches) may use only the first N - 2 cores, at most
 2N / 3 per request, and runs CMD under nice 10, so 2 cores stay free for foreground work.
 
 Memory: CMD and everything it started are measured 4 times a second, compressed memory included, and
@@ -100,8 +101,8 @@ def say(text):
 class Pool:
     """Units of cores or GB, one lock file each."""
 
-    def __init__(self, unit, size):
-        self.dir, self.size, self.unit = os.path.join(DIR, unit), size, unit
+    def __init__(self, unit, size, in_turn=False):
+        self.dir, self.size, self.unit, self.in_turn = os.path.join(DIR, unit), size, unit, in_turn
         os.makedirs(self.dir, exist_ok=True)
 
     def grab(self, want, usable, held, owner):
@@ -123,20 +124,27 @@ class Pool:
     def take(self, want, usable=None, owner=None, quiet=False):
         """Block until `want` units are held; returns the open files (closing releases them).
 
-        First try for all at once. Failing that, join the queue (one waiter at a time) and keep
-        each unit as it frees: only the queue head holds a partial set, so two waiters can't
-        deadlock, and a big request isn't starved by small ones."""
+        First try for all at once; an in_turn pool allows that only when nobody is queued. Failing
+        that, join the queue (one waiter at a time) and keep each unit as it frees: only the queue
+        head holds a partial set, so two waiters can't deadlock, and a big request isn't starved."""
         usable, owner, held = usable or self.size, owner or os.getpid(), []
-        self.grab(want, usable, held, owner)
-        if len(held) == want:
-            return held
-        for f in held:
-            f.close()
-        held = []
-        if not quiet:
-            say(f"waiting for {want} of {usable} {self.unit} (job --status)")
         with open(os.path.join(self.dir, "queue"), "a") as queue:
-            fcntl.flock(queue, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                first = True
+            except BlockingIOError:
+                first = False
+            if first or not self.in_turn:
+                self.grab(want, usable, held, owner)
+                if len(held) == want:
+                    return held
+            if not quiet:
+                say(f"waiting for {want} of {usable} {self.unit} (job --status)")
+            if not first:
+                for f in held:
+                    f.close()
+                held = []
+                fcntl.flock(queue, fcntl.LOCK_EX)
             while True:
                 self.grab(want, usable, held, owner)
                 if len(held) == want:
@@ -162,7 +170,7 @@ def cores():
 
 
 def memory():
-    return Pool("GB", int(os.environ.get("JOB_POOL_GB") or sysctl("hw.memsize") / GB * 0.42))
+    return Pool("GB", int(os.environ.get("JOB_POOL_GB") or sysctl("hw.memsize") / GB * 0.42), in_turn=True)
 
 
 def take_cores(k, bg, **kw):
@@ -357,6 +365,19 @@ def selftest():
         assert b.poll() is None and booked()[0] == 2
         a.terminate()
         assert b.wait(10) == 0
+        # A new request goes behind a waiting one, even when memory frees before the waiter looks.
+        a = start("job", "--gb", "6", "--", "sleep", "20")
+        until(lambda: booked()[1] == 6)
+        b = start("job", "--gb", "6", "--", "true")
+        until(lambda: booked()[1] == 8)  # b is at the front, holding the last 2
+        b.send_signal(signal.SIGSTOP)
+        a.terminate()
+        a.wait(10)
+        c = start("job", "--gb", "6", "--", "true")
+        time.sleep(1.5)
+        cut = c.poll() is not None
+        b.send_signal(signal.SIGCONT)
+        assert b.wait(10) == 0 and c.wait(10) == 0 and not cut, "a new request cut the line"
         # --hold: grants cores and no memory, frees them when stdin closes.
         h = start("job", "--hold", "--cores", "3")
         assert h.stdout.readline() == "granted 3\n" and booked() == (3, 0)
