@@ -4,6 +4,7 @@
   job [--cores K] [--gb G] [--bg] -- CMD ARG...   run CMD once K cores (default 1) and its memory are free
   job --hold [--cores K] [--bg]                   hold K cores until stdin closes
   job --status                                    who holds what, and how much memory is free
+  job --log [TEXT]                                the last 30 runs whose command or folder has TEXT: booked, peak, wait
   job --selftest
 
 Pools: N cores (all but 2) and M GB (42% of the Mac's memory), in ~/.cache/job. Each core or GB is a lock file, held with flock, so it frees itself when its holder dies. A request
@@ -11,10 +12,12 @@ waits until all it asked for is free, and for memory goes behind anyone already 
 taken past the queue, so a waiting --bg job never blocks foreground work. --bg (sweeps, searches) may use only the first N - 2 cores, at most
 2N / 3 per request, and runs CMD under nice 10, so 2 cores stay free for foreground work.
 
-Memory: CMD and everything it started are measured 4 times a second, compressed memory included, and
-killed (exit 137) past G GB, or when the Mac's free memory drops under 10%. Without --gb the limit is
-4 GB, and only 1 GB per core (at most 4) is booked, so small jobs still run side by side. Anything
-CMD leaves running is killed when it ends.
+Memory: book the peak you expect (--gb), with no padding; job --log shows past peaks. CMD and everything
+it started are measured 4 times a second, compressed memory included. It may run past its booking, to 1.5
+times G, while the Mac has 30% of its memory free; past that, or past G when less is free, it is killed (exit
+137). Under 10% free, jobs past what they booked die at once and the rest after 2 seconds. Without --gb the
+limit is 4 GB, with no stretch, and only 1 GB per core (at most 4) is booked, so small jobs still run side by
+side. Anything CMD leaves running is killed when it ends. Each run adds a line to runs.jsonl beside the pools.
 
 CMD finds what it holds in $JOB_CORES and $JOB_GB; size the worker pool from the first. A job started inside a job runs
 under the outer one's limits, and is refused if it asks for more memory than that.
@@ -23,9 +26,11 @@ under the outer one's limits, and is refused if it asks for more memory than tha
 `granted K`, keep the pipe open while working. It books no memory, and only warns once the script
 that spawned it passes 4 GB. SIGKILL on job itself leaves CMD running without a limit; use SIGTERM.
 """
-import ctypes, fcntl, math, os, select, signal, subprocess, sys, tempfile, time
+import ctypes, fcntl, json, math, os, select, signal, subprocess, sys, tempfile, time
 
-GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, 4
+GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, int(os.environ.get("JOB_TEST_DEFAULT_GB") or 4)
+STRETCH, STRETCH_FREE = 1.5, 30  # a job may pass its --gb by this factor while this % of memory is free
+LOG_BYTES = 5e6  # runs.jsonl moves to runs.old.jsonl past this
 DIR = os.path.expanduser(os.environ.get("JOB_DIR", "~/.cache/job"))
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -180,22 +185,46 @@ def take_cores(k, bg, **kw):
     return pool.take(max(1, min(k, usable, 2 * n // 3 if bg else n)), usable, **kw)
 
 
-def run(cmd, env, nice, gb, booked):
-    """Run cmd, watching the memory of everything it starts."""
+def record(row):
+    """Add one finished run to the log. A log that can't be written never fails the job."""
+    path = os.path.join(DIR, "runs.jsonl")
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > LOG_BYTES:
+            os.replace(path, path.replace(".jsonl", ".old.jsonl"))
+        with open(path, "a", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:  # commands can hold private paths
+            f.write(json.dumps(row) + "\n")
+    except OSError as e:
+        say(f"could not log this run: {e}")
+
+
+def show_log(text):
+    path = os.path.join(DIR, "runs.jsonl")
+    rows = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
+    rows = [r for r in rows if text in r["cmd"] or text in r["cwd"]]
+    for r in rows[-30:]:
+        end = f"KILLED {r['killed']}" if r["killed"] else f"exit {r['exit']}"
+        print(f"{r['start']}  peak {r['peak_gb']:.1f} of {r['gb']:g} GB, {r['cores']} cores, waited {r['waited_s']}s, ran {r['ran_s']}s, {end}: {r['cmd'][:110]}")
+    if not rows:
+        print("no logged runs match")
+
+
+def run(cmd, env, nice, gb, booked, stretch=1, row=None):
+    """Run cmd, watching the memory of everything it starts. row: what to log about it besides the outcome."""
     def stop(sig, _):
         raise SystemExit(128 + sig)
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(s, stop)
     proc = subprocess.Popen(cmd, env=env, preexec_fn=(lambda: os.nice(10)) if nice else None)
-    tree, peak, low = Tree(proc.pid), 0, 0
+    tree, peak, low, why, t0 = Tree(proc.pid), 0, 0, None, time.time()
     try:
         while proc.poll() is None:
             used, free = tree.scan(), free_percent()
             peak = max(peak, used)
             low = low + 1 if free < FLOOR_FREE else 0
-            why = None
-            if used > gb * GB:
-                why = f"it reached {used / GB:.1f} GB, over its {gb:g} GB cap. If it needs more: job --gb N -- CMD"
+            if used > gb * stretch * GB:
+                why = f"it reached {used / GB:.1f} GB, over its {gb * stretch:g} GB limit ({gb:g} GB booked). If it needs more: job --gb N -- CMD"
+            elif used > gb * GB and free < STRETCH_FREE:
+                why = f"it reached {used / GB:.1f} GB, over the {gb:g} GB it booked, with the Mac down to {free}% free memory. If it needs more: job --gb N -- CMD"
             elif low and (used > booked * GB or low * POLL > 2):  # jobs past what they booked go first
                 why = f"the Mac was down to {free}% free memory (this job had {used / GB:.1f} GB)"
             if why:
@@ -206,8 +235,8 @@ def run(cmd, env, nice, gb, booked):
                 proc.wait(POLL)
             except subprocess.TimeoutExpired:
                 pass
-        if peak > GB / 2:
-            say(f"peak {peak / GB:.1f} GB of {gb:g} GB")
+        if peak > min(GB / 2, gb * GB):
+            say(f"peak {peak / GB:.1f} GB of {gb:g} GB" + (f"; book --gb {math.ceil(peak / GB)} next time" if peak > gb * GB else ""))
         return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
     except SystemExit:
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -220,6 +249,9 @@ def run(cmd, env, nice, gb, booked):
         raise
     finally:
         tree.kill(proc)
+        if row:
+            code = 137 if why else proc.returncode
+            record(row | {"ran_s": round(time.time() - t0), "peak_gb": round(peak / GB, 2), "exit": code, "killed": why})
 
 
 def hold(granted, owner):
@@ -250,6 +282,8 @@ def main():
         sys.exit(f"{name} was replaced by job: job --cores K --gb G -- CMD (job --help)")
     i = a.index("--") if "--" in a else len(a)
     opts, cmd = a[:i], a[i + 1:]
+    if a[:1] == ["--log"] and len(a) < 3:
+        return show_log("".join(a[1:]))
     flags, values = set(), {}
     while opts:
         o = opts.pop(0)
@@ -278,7 +312,7 @@ def main():
         sys.exit(f"job: --gb {gb:g} is more than the {have_gb:g} GB of the job this runs inside; put --gb on the outer one" if 0 < have_gb < gb
                  else f"job: --gb must be above 0 and at most {top}")
     # Memory before cores, everywhere: whoever waits for memory holds no cores, so the two queues can't deadlock.
-    booked, held = 0, []
+    booked, held, t0, start = 0, [], time.time(), time.strftime("%Y-%m-%d %H:%M")
     if not have_gb:
         booked = math.ceil(gb) if gb else min(DEFAULT_GB, max(1, k), top)
         held += memory().take(booked)
@@ -289,7 +323,10 @@ def main():
         env["JOB_CORES"] = str(len(taken))
     if not held:
         os.execvpe(cmd[0], cmd, env)
-    sys.exit(run(cmd, env, bg and not have_cores, float(env["JOB_GB"]), booked or have_gb))
+    row = None if have_gb else {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": int(env["JOB_CORES"]),
+                                "gb": float(env["JOB_GB"]), "booked_gb": booked, "waited_s": round(time.time() - t0)}
+    # A job inside a job may stretch as far as the outer one, which does the limiting.
+    sys.exit(run(cmd, env, bg and not have_cores, float(env["JOB_GB"]), booked or have_gb, STRETCH if gb or have_gb else 1, row))
 
 
 def selftest():
@@ -299,7 +336,7 @@ def selftest():
     nap = "import time; time.sleep(20)"
     with tempfile.TemporaryDirectory() as d:
         base = {k: v for k, v in os.environ.items() if k not in ("JOB_CORES", "JOB_GB")}
-        base |= {"JOB_DIR": d, "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8"}
+        base |= {"JOB_DIR": d, "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8", "JOB_TEST_FREE": "80"}
 
         def start(name, *args, **env):
             return subprocess.Popen([f"{here}/{name}", *args], env=base | env, stdin=subprocess.PIPE,
@@ -339,11 +376,21 @@ def selftest():
         assert go("job", "--", "sh", "-c", "exit 7")[0] == 7
         # Past the limit, one process or several workers together: all of them die.
         code, _, err = go("job", "--gb", "0.4", "--", py, "-c", hog.format(mb=700, s=20))
-        assert code == 137 and "over its 0.4 GB cap" in err, err
+        assert code == 137 and "over its 0.6 GB limit" in err, err
         mark = f"jobtest{os.getpid()}"
         workers = f"import subprocess,sys\np=[subprocess.Popen([sys.executable,'-c',{hog.format(mb=200, s=20)!r},'{mark}']) for _ in range(4)]\n[x.wait() for x in p]"
         assert go("job", "--gb", "0.5", "--", py, "-c", workers)[0] == 137 and not alive(mark)
         assert go("job", "--gb", "1", "--", py, "-c", hog.format(mb=100, s=0.6))[0] == 0
+        # Past its booking: fine up to 1.5 times while the Mac has room, killed when it doesn't. No stretch without --gb.
+        over = ("job", "--gb", "0.4", "--", py, "-c", hog.format(mb=480, s=1))
+        code, _, err = go(*over)
+        assert code == 0 and "book --gb 1 next time" in err, (code, err)
+        code, _, err = go(*over, JOB_TEST_FREE="20")
+        assert code == 137 and "over the 0.4 GB it booked" in err, (code, err)
+        assert go("job", "--", py, "-c", hog.format(mb=1200, s=20), JOB_TEST_DEFAULT_GB="1")[0] == 137
+        rows = [json.loads(line) for line in open(os.path.join(d, "runs.jsonl"))][-3:]
+        assert [bool(r["killed"]) for r in rows] == [False, True, True] and rows[0]["peak_gb"] > 0.4 and rows[0]["exit"] == 0, rows
+        assert "KILLED" in go("job", "--log", "bytearray")[1] and "no logged" in go("job", "--log", "zzz")[1]
         # Low on memory: a job past what it booked dies at once, one within it after 2 seconds.
         for mb, soon in ((1300, True), (50, False)):
             t = time.time()
