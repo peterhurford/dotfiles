@@ -1227,6 +1227,23 @@ def project_lock(w):
     return p.rstrip("/") + ".lock" if os.path.exists(p.rstrip("/") + ".lock") else p + "lock"
 
 
+def hint(w):
+    """A plain job that waits names --auto when the Mini has room, and only then."""
+    def waits(*args, **kw):
+        p = w.start("--cores", "3", *args, to=None, **kw)
+        time.sleep(6)
+        p.terminate()
+        return p.communicate(timeout=20)[1]
+    code, _, err = w.go("--", "true", to=None)
+    assert code == 0 and "--auto" not in err, err
+    w.fill(None, "4")
+    assert "start it with job --auto" in waits("--", "true")
+    for args, kw in ((("--", "claude", "-p"), {}), (("--", "true"), {"JOB_TEST_MINI": "", "JOB_MINI": "nobody@localhost.invalid"})):
+        assert "--auto" not in waits(*args, **kw), args
+    w.fill("--mini", "8")
+    assert "--auto" not in waits("--", "true")
+
+
 def half_missing(w):
     """The laptop's half of --status needs nothing from this file."""
     shutil.copy(w.path, f"{w.d}/job")
@@ -1285,7 +1302,7 @@ def cleaning_race(w):
     assert early == [None, None] and ends == [("b\n", 0)] * 2, (early, ends)
 
 
-CASES = (links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, half_missing, agent_dies, cleaning, cleaning_race)
+CASES = (links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, hint, half_missing, agent_dies, cleaning, cleaning_race)
 
 
 def whole_runs(w):

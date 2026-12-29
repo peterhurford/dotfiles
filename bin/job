@@ -382,6 +382,17 @@ def mini():
     return job_mini
 
 
+def suggest_mini(cmd, k, booked, waiting):
+    """A plain job still waiting: say so once if the Mini could take it now. Its trouble is never this job's."""
+    try:
+        m = mini()
+        f = None if m.runs_claude(cmd) else m.status()
+        if f and f["reachable"] and f["cores"] - f["cores_held"] >= k and f["gb"] - f["gb_booked"] >= booked and waiting.is_set():
+            say("the Mac Mini has room now: if CMD needs only files in the project folder, stop this and start it with job --auto")
+    except Exception:
+        pass
+
+
 def main():
     name, a = os.path.basename(sys.argv[0]), sys.argv[1:]
     if name in ("cpu-slots", "mem-cap"):  # old branches run with no cap at all when these are missing
@@ -427,6 +438,12 @@ def main():
             os.kill(os.getpid(), signal.SIGTERM)
         threading.Thread(target=orphaned, daemon=True).start()
     booked, held, grow, t0, start = 0, [], None, time.time(), time.strftime("%Y-%m-%d %H:%M")
+    waiting = threading.Event()
+    if not (have_cores or have_gb or ON_MINI) and os.environ.get("JOB_MINI") != "off":
+        waiting.set()
+        ask = threading.Timer(3, suggest_mini, (cmd, k, to_book(k, gb, top), waiting))
+        ask.daemon = True
+        ask.start()
     if not have_gb:
         booked, pool = to_book(k, gb, top), memory()
         mine = pool.take(booked)
@@ -440,6 +457,9 @@ def main():
         taken = take_cores(k, bg)
         held += taken
         env["JOB_CORES"] = str(len(taken))
+    if waiting.is_set():
+        waiting.clear()
+        ask.cancel()
     if not held:
         os.execvpe(cmd[0], cmd, env)
     row = None if have_gb else {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": int(env["JOB_CORES"]),
