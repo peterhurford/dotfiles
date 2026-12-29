@@ -31,7 +31,7 @@ REFUSED, UNREACHABLE, CUT, NOT_BACK = 120, 121, 122, 123  # exit codes of our ow
 JUNK = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store", ".venv", "venv"}
 ASIDE = ".mini-"  # NAME.mini-RUN is the Mini's version of a file the laptop also changed
 GRANTED = b"\x1djob granted\n"  # on the run's stderr, once it holds its cores and memory
-GATE = ': > "$0/granted"; until [ -e "$0/go" ]; do sleep 0.1; done; exec nice -n 10 "$@"'
+GATE = ': > "$0/granted"; until [ -e "$0/go" ]; do kill -0 $PPID 2>/dev/null || exit 1; sleep 0.1; done; exec nice -n 10 "$@"'
 BOOT = "/usr/bin/python3 -Iuc 'import sys; i=sys.stdin.buffer; exec(compile(i.read(int(i.readline())), \"job_mini\", \"exec\")); agent()'"
 
 
@@ -68,9 +68,10 @@ def copy_bytes(src, dst, n):
 # ---- rules, no I/O to the other machine ----
 
 SECRET_NAMES = {".git", ".netrc", "_netrc", ".pgpass", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".htpasswd", ".my.cnf", ".boto", ".s3cfg", ".aws", ".azure",
-                ".gnupg", ".kube", "kubeconfig", ".ssh", ".docker", ".private", ".password-store", "auth.json"}
+                ".gnupg", ".kube", "kubeconfig", ".ssh", ".docker", ".private", ".password-store", "auth.json", ".mcp.json"}
 SECRET_ENDS = (".pem", ".key", ".p12", ".pfx", ".p8", ".ppk", ".jks", ".keystore", ".keychain", ".keychain-db", ".kdbx", ".gpg")
-SECRET_WORDS = r"credential|secret|token|oauth|passw|passphrase|(api|access|private)[-_ .]?key|service[-_ .]?account|\.env(?![a-z])"
+SECRET_WORDS = r"credential|secret|token|oauth|passw|passphrase|(api|access|private|deploy|signing|ssh)[-_ .]?key|service[-_ .]?account|\.env(?![a-z])|vault[-_]?pass|(?<![a-z])pwd(?![a-z])|\.tfvars|\.tfstate|"
+SECRET_WORDS += r"(?<![a-z])keys?\.(json|txt|ya?ml)$|(?<![a-z])cookies?\.(txt|json|db|sqlite)"
 
 
 def secret(rel):
@@ -201,10 +202,10 @@ def snapshot(top):
     out, real = {}, os.path.realpath(top) + "/"
     for d, dirs, names in os.walk(top):
         links = [x for x in dirs if os.path.islink(f"{d}/{x}")]
-        dirs[:] = [x for x in dirs if x != ".git" and x not in links]
+        dirs[:] = [x for x in dirs if x.lower() != ".git" and x not in links]  # .GIT is the same folder on a Mac's disk
         for n in names + links:
             path = f"{d}/{n}"
-            if n != ".git":
+            if n.lower() != ".git":
                 out[os.path.relpath(path, top)] = sig(path) if os.path.isfile(path) and os.path.realpath(path).startswith(real) else None
     return out
 
@@ -263,6 +264,20 @@ def on_mini_sync(h, home):
     reply({"ok": True})
 
 
+def poetry_pins(text):
+    """poetry.lock as requirements lines, every group and extra included; ValueError when a package comes from neither PyPI nor another index."""
+    out = []
+    for block in text.split("[[package]]")[1:]:
+        name, version = (re.search(rf'^{k} = "(.+?)"', block, re.M)[1] for k in ("name", "version"))
+        if re.search(r'^type = "(git|url|file|directory)"', block, re.M):
+            raise ValueError(f"poetry.lock takes {name} from outside a package index; give the project a requirements.txt")
+        line = re.search(r"^markers = (.*)", block, re.M)  # one string, or {group = "...", ...}
+        marks = [json.loads(m) for m in re.findall(r'"(?:[^"\\]|\\.)*"', line[1])] if line else []
+        marks = [re.sub(r'extra == "[^"]*"', 'python_version >= "3"', m) for m in marks]
+        out.append(f"{name}=={version}" + (" ; " + " or ".join(f"({m})" for m in marks) if marks else ""))
+    return "\n".join(out) + "\n"
+
+
 def python_env(h, made, top, folder, env, watch):
     """Make the run's environment: (what it was made from, None), or (None, why not)."""
     d = folder
@@ -271,7 +286,7 @@ def python_env(h, made, top, folder, env, watch):
         if "pyproject.toml" in have:
             with open(f"{d}/pyproject.toml") as f:
                 if not re.search(r"^\[project\]", f.read(), re.M):  # only settings for tools
-                    have = [f for f in have if f == "requirements.txt"]
+                    have = [f for f in have if f == "requirements.txt"] or [f for f in ("poetry.lock",) if os.path.isfile(f"{d}/{f}")]
         if have or d == top:
             break
         d = os.path.dirname(d)
@@ -282,12 +297,20 @@ def python_env(h, made, top, folder, env, watch):
         return None, "uv is not on the Mini"
     source = "uv.lock" if "uv.lock" in have else " and ".join(have)
     say(f"making its Python environment on the Mini from {source}")
-    python = ["--python", h["python"]] if h["python"] else []
+    python = ["--python", h["python"]] if not os.path.isfile(f"{d}/.python-version") else []
+    files = have
+    if have == ["poetry.lock"]:
+        with open(f"{d}/poetry.lock") as f, open(f"{made}.txt", "w") as g:
+            try:
+                g.write(poetry_pins(f.read()))
+            except ValueError as e:
+                return None, str(e)
+        files = [f"{made}.txt"]
     if source == "uv.lock":
         steps = [[uv, "sync", "-q", "--frozen", "--no-install-project", *python]]
     else:
         steps = [[uv, "venv", "-q", *python, made],
-                 [uv, "pip", "install", "-q", "--python", f"{made}/bin/python", *(x for f in have for x in ("-r", f))]]
+                 [uv, "pip", "install", "-q", "--python", f"{made}/bin/python", *(x for f in files for x in ("-r", f))]]
     for step in steps:
         if watch(step, dict(env, UV_PROJECT_ENVIRONMENT=made), d):
             return None, f"could not make the Python environment from {source} (uv's message is above)"
@@ -637,7 +660,7 @@ def place(root, rel, stage, seen, run):
     up, dst = os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
 
     def within(p):
-        return (p + "/").startswith(root + "/") and ".git" not in os.path.relpath(p, root).split("/")
+        return (p + "/").startswith(root + "/") and ".git" not in os.path.relpath(p, root).lower().split("/")
     if os.path.isabs(rel) or ".." in rel.split("/") or not within(up) or private(up):
         raise OSError("its folder here is a link out of the project" if not within(up) else "not a place results may go")
     if not within(dst) or os.path.islink(path) and not os.path.isfile(dst):  # a link that leads out of the project, or nowhere
@@ -773,7 +796,7 @@ def mini(job, o, cmd, here, why):
         with open(f"{folder}/{n}") as f:
             tools[n] = f.read()
     tools["claude"] = "#!/bin/sh\necho 'job: claude can not run on the Mini this way: its login does not work over ssh' >&2\nexit 120\n"
-    python = None
+    python = "%d.%d" % sys.version_info[:2]  # what runs here without a .venv; never the Mini's own old one
     for v in ("venv", ".venv"):
         if os.path.isfile(f"{root}/{v}/pyvenv.cfg"):
             with open(f"{root}/{v}/pyvenv.cfg") as f:
@@ -854,7 +877,7 @@ def mini(job, o, cmd, here, why):
             pumping.join(3)
             raise Refuse("the connection to the Mini dropped" if r.p.returncode == 255 else "the Mini could not prepare it (its message is above)")
         r.p.wait()
-    except LaptopFirst:
+    except (LaptopFirst, Refuse):
         over.set()
         r.end()
         raise
@@ -970,10 +993,13 @@ def selftest(path):
     """The rules, then whole runs against a pretend Mini in a temporary folder. Small: no load on the laptop."""
     import tempfile
     for p in (".git/x", ".env", ".env.local", "a/b.pem", "x.KEY", "id_rsa", "my_credentials.json", "secrets/a", "Token.txt", "oauth.json", ".oauth2.x",
-              ".aws/config", ".kube/x", "a.p8", "x.keystore", "private-key.txt", ".pypirc", "prod.env.bak"):
+              ".aws/config", ".kube/x", "a.p8", "x.keystore", "private-key.txt", ".pypirc", "prod.env.bak",
+              ".vault_pass", "deploy_key", "prod.tfvars", "x.tfstate.backup", "db_pwd.txt", "keys.json", "cookies.txt", ".mcp.json"):
         assert secret(p), p
-    for p in ("src/main.py", "environment.yml", "keys.py", "x.environment", "data/idle.csv", ".gitignore"):
+    for p in ("src/main.py", "environment.yml", "keys.py", "monkeys.json", "first_pass.py", "x.environment", "data/idle.csv", ".gitignore"):
         assert not secret(p), p
+    lock_text = '[[package]]\nname = "a"\nversion = "1.0"\n[[package]]\nname = "b"\nversion = "2"\nmarkers = {main = "extra == \\"x\\"", dev = "sys_platform == \\"win32\\""}\n'
+    assert poetry_pins(lock_text) == 'a==1.0\nb==2 ; (python_version >= "3") or (sys_platform == "win32")\n', poetry_pins(lock_text)
     for c in (["claude", "-p"], ["env", "-u", "ANTHROPIC_API_KEY", "claude", "-p", "x"], ["/x/bin/claude"], ["sh", "-c", "cd a && claude -p x"], ["nice", "-n", "5", "claude"]):
         assert runs_claude(c), c
     for c in (["python", "x.py", "--model", "claude"], ["python", "claude.py"], ["sh", "-c", "python claude/run.py"], ["echo", "claude"]):

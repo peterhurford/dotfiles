@@ -42,7 +42,7 @@ that going past a booking also needs GB nobody else booked, so all of them toget
     what changed since last time. Over 5 GB needs --big. Never sent, even when named: names that look like a secret (.env, *.pem, *.key, id_*,
     .netrc, .aws, any with credential, secret, token, oauth, password, api_key; the full list is in job_mini.py), and links that lead
     out of the project. What is left out is named first; a source file such as tokenizer.py can be among it.
-  Python: each run gets its own environment, made from uv.lock, pyproject.toml or requirements.txt, or without one on top of the
+  Python: each run gets its own environment, made from uv.lock, pyproject.toml, requirements.txt or poetry.lock, or without one on top of the
     Mini's `dev`; what CMD installs goes there and is gone afterwards.
     Paths in CMD to a .venv, a python or the project become the Mini's. CMD gets no stdin and none of this shell's
     variables: -- env NAME=VALUE CMD.
