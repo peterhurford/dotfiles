@@ -3,7 +3,10 @@
 
   job [--cores K] [--gb G] [--bg] -- CMD ARG...   run CMD once K cores (default 1) and its memory are free
   job --hold [--cores K] [--bg]                   hold K cores until stdin closes
-  job --status                                    who holds what, and how much memory is free
+  job --auto [--cores K] [--gb G] [--send PATH]... [--back PATH]... -- CMD ARG...
+                                                  the same, on whichever of the laptop and the Mac Mini has room first
+  job --mini ... [--big] -- CMD ARG...            on the Mini only, from a project folder
+  job --status [--json]                           both machines: what is free, and each job's session, size and time
   job --log [TEXT]                                the last 30 runs whose command or folder has TEXT: booked, peak, wait
   job --selftest
 
@@ -25,11 +28,33 @@ under the outer one's limits, and is refused if it asks for more memory than tha
 --hold is for a script that sizes its own pool: spawn it with stdin as a pipe, read one line
 `granted K`, keep the pipe open while working. It books no memory, and only warns once the script
 that spawned it passes 4 GB. SIGKILL on job itself leaves CMD running without a limit; use SIGTERM.
+
+Each run says on stderr where it runs and why when it starts, and the machine, time and peak memory when it ends.
+
+--auto: this job may run on either machine. The laptop if its cores and memory are free now; else whichever grants
+them first. It stays on the laptop, and says why, when the Mini is unreachable or can't take it, or when over 500 MB would
+have to be sent first. --mini never runs CMD on the laptop: the Mini, or a message and an exit code.
+
+On the Mini (bin/job_mini.py) CMD runs at low priority in a copy of the project; its output shows here as it comes and its
+exit code is returned. Jobs there share 8 cores and 9 GB. The memory rules are the same, except
+that going past a booking also needs GB nobody else booked, so all of them together stay under 9.
+  Sent: files git tracks or would add, and each ignored file or folder named with --send; outside git, only --send. Only
+    what changed since last time. Over 5 GB needs --big. Never sent, even when named: .git, .env*, .oauth2*, id_*, *.pem, *.key,
+    any file or folder with credential, secret, token or oauth in its name, and anything in ~/.private or ~/.ssh.
+  Python: an environment built there from uv.lock, pyproject.toml or requirements.txt and kept; without one, the Mini's `dev`.
+    Paths in CMD to a .venv, a python or the project become the Mini's. CMD gets no stdin and none of this shell's
+    variables: -- env NAME=VALUE CMD.
+  Back: files CMD created or changed (not caches), and each --back path. A laptop file that changed since it was sent, or
+    exists but was not sent, is never overwritten: the Mini's version lands beside it as NAME.mini-RUN. Nothing is deleted here.
+  Ctrl-C, a kill, or 45 seconds without contact (a sleeping laptop too) stops the job there. Runs stay in ~/mini_jobs 7 days.
+  Exit: CMD's own, or 120 refused, 121 the Mini is unreachable (nothing ran), 122 connection lost during the run,
+    123 CMD succeeded but not every result came back.
 """
-import ctypes, fcntl, json, math, os, select, signal, subprocess, sys, tempfile, time
+import ctypes, fcntl, json, math, os, re, select, signal, subprocess, sys, tempfile, time
 
 GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, int(os.environ.get("JOB_TEST_DEFAULT_GB") or 4)
 STRETCH, STRETCH_FREE = 1.5, 30  # a job may pass its --gb by this factor while this % of memory is free
+ON_MINI = os.environ.get("JOB_ON_MINI")  # started there by job --mini: the laptop's side does the talking
 LOG_BYTES = 5e6  # runs.jsonl moves to runs.old.jsonl past this
 DIR = os.path.expanduser(os.environ.get("JOB_DIR", "~/.cache/job"))
 libc = ctypes.CDLL(None, use_errno=True)
@@ -126,8 +151,8 @@ class Pool:
             f.seek(0); f.truncate(); f.write(f"{owner}\n"); f.flush()
             held.append(f)
 
-    def take(self, want, usable=None, owner=None, quiet=False):
-        """Block until `want` units are held; returns the open files (closing releases them).
+    def take(self, want, usable=None, owner=None, quiet=False, now=False):
+        """Block until `want` units are held; returns the open files (closing releases them). now: None instead of waiting.
 
         First try for all at once; an in_turn pool allows that only when nobody is queued. Failing
         that, join the queue (one waiter at a time) and keep each unit as it frees: only the queue
@@ -143,7 +168,11 @@ class Pool:
                 self.grab(want, usable, held, owner)
                 if len(held) == want:
                     return held
-            if not quiet:
+            if now:
+                for f in held:
+                    f.close()
+                return None
+            if not (quiet or ON_MINI):
                 say(f"waiting for {want} of {usable} {self.unit} (job --status)")
             if not first:
                 for f in held:
@@ -157,7 +186,7 @@ class Pool:
                 time.sleep(1)
 
     def holders(self):
-        """{pid: units held}"""
+        """{pid: [units held, since when]}"""
         out = {}
         for i in range(self.size):
             with open(os.path.join(self.dir, str(i)), "a+") as f:
@@ -166,7 +195,7 @@ class Pool:
                 except BlockingIOError:
                     f.seek(0)
                     pid = int(f.read().strip() or 0)
-                    out[pid] = out.get(pid, 0) + 1
+                    out[pid] = [out.get(pid, [0])[0] + 1, os.fstat(f.fileno()).st_mtime]
         return out
 
 
@@ -197,19 +226,35 @@ def record(row):
         say(f"could not log this run: {e}")
 
 
+def to_book(k, gb, top):
+    return math.ceil(gb) if gb else min(DEFAULT_GB, max(1, k), top)
+
+
+def ended(machine, row):
+    """The last line of a run."""
+    s, peak, gb = row["ran_s"], row["peak_gb"], row["gb"]
+    took = "time not known" if s is None else f"{s} s" if s < 90 else f"{s / 60:.0f} min" if s < 5400 else f"{s / 3600:.1f} hours"
+    say(f"ran on {machine}: {took}, peak memory " + ("not known" if peak is None else f"{peak:.1f} of {gb:g} GB" + (f"; book --gb {math.ceil(peak)} next time" if peak > gb else "")))
+
+
 def show_log(text):
     path = os.path.join(DIR, "runs.jsonl")
     rows = [json.loads(line) for line in open(path)] if os.path.exists(path) else []
     rows = [r for r in rows if text in r["cmd"] or text in r["cwd"]]
     for r in rows[-30:]:
+        there, peak = " on the Mini" if r.get("machine") == "mini" else "", "?" if r["peak_gb"] is None else f"{r['peak_gb']:.1f}"
         end = f"KILLED {r['killed']}" if r["killed"] else f"exit {r['exit']}"
-        print(f"{r['start']}  peak {r['peak_gb']:.1f} of {r['gb']:g} GB, {r['cores']} cores, waited {r['waited_s']}s, ran {r['ran_s']}s, {end}: {r['cmd'][:110]}")
+        print(f"{r['start']}  peak {peak} of {r['gb']:g} GB, {r['cores']} cores{there}, waited {r['waited_s']}s, ran {r['ran_s']}s, {end}: {r['cmd'][:110]}")
     if not rows:
         print("no logged runs match")
 
 
-def run(cmd, env, nice, gb, booked, stretch=1, row=None):
-    """Run cmd, watching the memory of everything it starts. row: what to log about it besides the outcome."""
+def run(cmd, env, nice, gb, booked, stretch=1, row=None, grow=None, why="plain job stays here"):
+    """Run cmd, watching the memory of everything it starts. row: what to log about it besides the outcome.
+    grow (the Mini's jobs): books more GB, up to the bytes given, and returns how many are held."""
+    talk = row and not ON_MINI
+    if talk:
+        say(f"running on the laptop ({row['cores']} core{'s' * (row['cores'] > 1)}, {gb:g} GB): {why}")
     def stop(sig, _):
         raise SystemExit(128 + sig)
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -225,6 +270,8 @@ def run(cmd, env, nice, gb, booked, stretch=1, row=None):
                 why = f"it reached {used / GB:.1f} GB, over its {gb * stretch:g} GB limit ({gb:g} GB booked). If it needs more: job --gb N -- CMD"
             elif used > gb * GB and free < STRETCH_FREE:
                 why = f"it reached {used / GB:.1f} GB, over the {gb:g} GB it booked, with the Mac down to {free}% free memory. If it needs more: job --gb N -- CMD"
+            elif grow and used > booked * GB and used > (booked := grow(used)) * GB:
+                why = f"it reached {used / GB:.1f} GB and other jobs have booked the rest of the pool. Book what it needs: job --gb N -- CMD"
             elif low and (used > booked * GB or low * POLL > 2):  # jobs past what they booked go first
                 why = f"the Mac was down to {free}% free memory (this job had {used / GB:.1f} GB)"
             if why:
@@ -235,8 +282,6 @@ def run(cmd, env, nice, gb, booked, stretch=1, row=None):
                 proc.wait(POLL)
             except subprocess.TimeoutExpired:
                 pass
-        if peak > min(GB / 2, gb * GB):
-            say(f"peak {peak / GB:.1f} GB of {gb:g} GB" + (f"; book --gb {math.ceil(peak / GB)} next time" if peak > gb * GB else ""))
         return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
     except SystemExit:
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -251,7 +296,10 @@ def run(cmd, env, nice, gb, booked, stretch=1, row=None):
         tree.kill(proc)
         if row:
             code = 137 if why else proc.returncode
-            record(row | {"ran_s": round(time.time() - t0), "peak_gb": round(peak / GB, 2), "exit": code, "killed": why})
+            row = row | {"ran_s": round(time.time() - t0), "peak_gb": round(peak / GB, 2), "exit": code, "killed": why}
+            record(row)
+            if talk:
+                ended("the laptop", row)
 
 
 def hold(granted, owner):
@@ -266,14 +314,59 @@ def hold(granted, owner):
             say(f"pid {owner} and its workers passed {DEFAULT_GB} GB with no memory booked; run it under job --gb N")
 
 
-def status():
-    c, m = cores(), memory()
+def session_tag(env):
+    """The Claude session as sessions.py names it: # and the first 4 letters of its ID."""
+    return env.get("JOB_SESSION") or ("#" + env["CLAUDE_CODE_SESSION_ID"][:4] if env.get("CLAUDE_CODE_SESSION_ID") else None)
+
+
+def facts():
+    """What this machine's pools hold, and who holds it."""
+    c, m, jobs = cores(), memory(), []
     held = {p.unit: p.holders() for p in (c, m)}
-    print(f"cores: {sum(held['cores'].values())} of {c.size} held")
-    print(f"memory: {sum(held['GB'].values())} of {m.size} GB booked, {free_percent()}% of the Mac's {sysctl('hw.memsize') / GB:.0f} GB free")
     for pid in sorted(held["cores"] | held["GB"]):
-        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-        print(f"  pid {pid}: {held['cores'].get(pid, 0)} cores, {held['GB'].get(pid, 0)} GB booked, using {Tree(pid).scan() / GB:.1f} GB: {cmd[:110]}")
+        def ps(*more):
+            return subprocess.run(["ps", *more, "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        full = ps("-E")  # the command, then its environment
+        env = {k: v for k in ("JOB_SESSION", "CLAUDE_CODE_SESSION_ID", "JOB_FOLDER", "PWD") for v in re.findall(rf" {k}=(.*?)(?= \w+=|$)", full)[-1:]}
+        cmd = re.sub(r"^\S*ython\S* (-\S+ )?(?=\S*job )", "", ps())
+        if ON_MINI and '"$@" ' in cmd:  # past the gate and its run folder: CMD itself
+            cmd = cmd.split('"$@" ', 1)[1].split(" ", 1)[-1]
+        since = [held[u][pid] for u in held if pid in held[u]]
+        jobs.append({"pid": pid, "session": session_tag(env), "folder": env.get("JOB_FOLDER") or env.get("PWD"),
+                     "cores": held["cores"].get(pid, [0])[0], "gb_booked": held["GB"].get(pid, [0])[0], "gb_used": round(Tree(pid).scan() / GB, 1),
+                     "seconds": round(time.time() - max(t for _, t in since)), "cmd": cmd[:300]})
+    return {"machine": "laptop", "reachable": True, "cores": c.size, "cores_held": sum(n for n, _ in held["cores"].values()), "gb": m.size,
+            "gb_booked": sum(n for n, _ in held["GB"].values()), "free_percent": free_percent(), "memory_gb": round(sysctl("hw.memsize") / GB), "jobs": jobs}
+
+
+def show(f, pad=""):
+    free = "" if f["free_percent"] is None else f", {f['free_percent']}% of the Mac's {f['memory_gb']} GB free"
+    print(f"{pad}cores: {f['cores_held']} of {f['cores']} held\n{pad}memory: {f['gb_booked']} of {f['gb']} GB booked{free}")
+    for j in f["jobs"]:
+        who = j["session"] or (j["folder"] or "?").replace(os.path.expanduser("~"), "~")
+        print(f"{pad}  {who}: {j['cores']} core{'s' * (j['cores'] != 1)}, {j['gb_booked']} GB booked, using {j['gb_used']:.1f} GB, for {j['seconds'] // 60} min (pid {j['pid']}): {j['cmd'][:110]}")
+
+
+def status(as_json):
+    here = facts()
+    if not as_json:
+        show(here)
+        sys.stdout.flush()
+    there = None if ON_MINI or os.environ.get("JOB_MINI") == "off" else mini().status()
+    if as_json:
+        print(json.dumps({"machines": [here] + [there] * bool(there)}))
+    elif there and there["reachable"]:
+        print(f"On the Mini ({there['disk_free_gb']} GB of disk free):")
+        show(there, "  ")
+    elif there:
+        print("Mini: unreachable")
+
+
+def mini():
+    """The --mini and --auto half, in its own file so that every other job starts without reading it."""
+    sys.dont_write_bytecode = True
+    import job_mini
+    return job_mini
 
 
 def main():
@@ -284,6 +377,8 @@ def main():
     opts, cmd = a[:i], a[i + 1:]
     if a[:1] == ["--log"] and len(a) < 3:
         return show_log("".join(a[1:]))
+    if "--mini" in opts or "--auto" in opts:
+        sys.exit(mini().main(sys.modules[__name__], opts, cmd))
     flags, values = set(), {}
     while opts:
         o = opts.pop(0)
@@ -292,14 +387,14 @@ def main():
                 values[o] = (int if o == "--cores" else float)(opts.pop(0))
             except ValueError:
                 sys.exit(f"job: {o} needs a number")
-        elif o in ("--bg", "--hold", "--status", "--selftest"):
+        elif o in ("--bg", "--hold", "--status", "--json", "--selftest"):
             flags.add(o)
         else:
             sys.exit(__doc__)
     if "--selftest" in flags:
         return selftest()
     if "--status" in flags:
-        return status()
+        return status("--json" in flags)
     if bool(cmd) == ("--hold" in flags):
         sys.exit(__doc__)
     bg, env = "--bg" in flags, dict(os.environ)
@@ -312,10 +407,15 @@ def main():
         sys.exit(f"job: --gb {gb:g} is more than the {have_gb:g} GB of the job this runs inside; put --gb on the outer one" if 0 < have_gb < gb
                  else f"job: --gb must be above 0 and at most {top}")
     # Memory before cores, everywhere: whoever waits for memory holds no cores, so the two queues can't deadlock.
-    booked, held, t0, start = 0, [], time.time(), time.strftime("%Y-%m-%d %H:%M")
+    booked, held, grow, t0, start = 0, [], None, time.time(), time.strftime("%Y-%m-%d %H:%M")
     if not have_gb:
-        booked = math.ceil(gb) if gb else min(DEFAULT_GB, max(1, k), top)
-        held += memory().take(booked)
+        booked, pool = to_book(k, gb, top), memory()
+        mine = pool.take(booked)
+        held += mine
+        if ON_MINI:  # free memory says little there: it swaps first, so past the booking only into GB nobody booked
+            def grow(used):
+                pool.grab(min(pool.size, math.ceil(used / GB)), pool.size, mine, os.getpid())
+                return len(mine)
         env["JOB_GB"] = f"{gb or min(DEFAULT_GB, top):g}"
     if not have_cores:
         taken = take_cores(k, bg)
@@ -326,7 +426,7 @@ def main():
     row = None if have_gb else {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": int(env["JOB_CORES"]),
                                 "gb": float(env["JOB_GB"]), "booked_gb": booked, "waited_s": round(time.time() - t0)}
     # A job inside a job may stretch as far as the outer one, which does the limiting.
-    sys.exit(run(cmd, env, bg and not have_cores, float(env["JOB_GB"]), booked or have_gb, STRETCH if gb or have_gb else 1, row))
+    sys.exit(run(cmd, env, bg and not have_cores, float(env["JOB_GB"]), booked or have_gb, STRETCH if gb or have_gb else 1, row, grow))
 
 
 def selftest():
@@ -336,7 +436,7 @@ def selftest():
     nap = "import time; time.sleep(20)"
     with tempfile.TemporaryDirectory() as d:
         base = {k: v for k, v in os.environ.items() if k not in ("JOB_CORES", "JOB_GB")}
-        base |= {"JOB_DIR": d, "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8", "JOB_TEST_FREE": "80"}
+        base |= {"JOB_DIR": d, "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8", "JOB_TEST_FREE": "80", "JOB_MINI": "off"}
 
         def start(name, *args, **env):
             return subprocess.Popen([f"{here}/{name}", *args], env=base | env, stdin=subprocess.PIPE,
@@ -373,7 +473,8 @@ def selftest():
         for old in ("cpu-slots", "mem-cap"):
             code, _, err = go(old, "--", "true")
             assert code and "replaced by job" in err, err
-        assert go("job", "--", "sh", "-c", "exit 7")[0] == 7
+        code, _, err = go("job", "--", "sh", "-c", "exit 7")
+        assert code == 7 and re.fullmatch(r"job: running on the laptop \(1 core, 4 GB\): .*\njob: ran on the laptop: \d s, peak memory .*\n", err), err
         # Past the limit, one process or several workers together: all of them die.
         code, _, err = go("job", "--gb", "0.4", "--", py, "-c", hog.format(mb=700, s=20))
         assert code == 137 and "over its 0.6 GB limit" in err, err
@@ -425,6 +526,15 @@ def selftest():
         cut = c.poll() is not None
         b.send_signal(signal.SIGCONT)
         assert b.wait(10) == 0 and c.wait(10) == 0 and not cut, "a new request cut the line"
+        # The Mini's rule: past its booking only into GB nobody booked.
+        big = ("job", "--gb", "1", "--", py, "-c", hog.format(mb=1250, s=1.5))
+        assert go(*big, JOB_ON_MINI="1")[0] == 0
+        a = start("job", "--gb", "7", "--", "sleep", "20")
+        until(lambda: booked()[1] == 7)
+        code, _, err = go(*big, JOB_ON_MINI="1")
+        assert code == 137 and "other jobs have booked" in err, (code, err)
+        a.terminate()
+        a.wait(10)
         # --hold: grants cores and no memory, frees them when stdin closes.
         h = start("job", "--hold", "--cores", "3")
         assert h.stdout.readline() == "granted 3\n" and booked() == (3, 0)
@@ -433,6 +543,8 @@ def selftest():
         assert w.poll() is None
         h.stdin.close()
         assert h.wait(10) == 0 and w.wait(10) == 0 and booked() == (0, 0)
+    signal.alarm(240)
+    mini().selftest(job)
     print("job: selftest ok")
 
 
