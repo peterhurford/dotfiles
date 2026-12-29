@@ -39,18 +39,21 @@ On the Mini (bin/job_mini.py) CMD runs at low priority in a copy of the project;
 exit code is returned. Jobs there share 8 cores and 9 GB. The memory rules are the same, except
 that going past a booking also needs GB nobody else booked, so all of them together stay under 9.
   Sent: files git tracks or would add, and each ignored file or folder named with --send; outside git, only --send. Only
-    what changed since last time. Over 5 GB needs --big. Never sent, even when named: .git, .env*, .oauth2*, id_*, *.pem, *.key,
-    any file or folder with credential, secret, token or oauth in its name, and anything in ~/.private or ~/.ssh.
-  Python: an environment built there from uv.lock, pyproject.toml or requirements.txt and kept; without one, the Mini's `dev`.
+    what changed since last time. Over 5 GB needs --big. Never sent, even when named: names that look like a secret (.env, *.pem, *.key, id_*,
+    .netrc, .aws, any with credential, secret, token, oauth, password, api_key; the full list is in job_mini.py), and links that lead
+    out of the project. What is left out is named first; a source file such as tokenizer.py can be among it.
+  Python: each run gets its own environment, made from uv.lock, pyproject.toml or requirements.txt, or without one on top of the
+    Mini's `dev`; what CMD installs goes there and is gone afterwards.
     Paths in CMD to a .venv, a python or the project become the Mini's. CMD gets no stdin and none of this shell's
     variables: -- env NAME=VALUE CMD.
   Back: files CMD created or changed (not caches), and each --back path. A laptop file that changed since it was sent, or
-    exists but was not sent, is never overwritten: the Mini's version lands beside it as NAME.mini-RUN. Nothing is deleted here.
+    exists but was not sent, is never overwritten: the Mini's version lands beside it as NAME.mini-RUN. Nothing is deleted here,
+    and nothing is written outside the project. Links to folders or out of the project don't come back; each is named.
   Ctrl-C, a kill, or 45 seconds without contact (a sleeping laptop too) stops the job there. Runs stay in ~/mini_jobs 7 days.
   Exit: CMD's own, or 120 refused, 121 the Mini is unreachable (nothing ran), 122 connection lost during the run,
     123 CMD succeeded but not every result came back.
 """
-import ctypes, fcntl, json, math, os, re, select, signal, subprocess, sys, tempfile, time
+import ctypes, fcntl, json, math, os, re, select, signal, subprocess, sys, tempfile, threading, time
 
 GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, int(os.environ.get("JOB_TEST_DEFAULT_GB") or 4)
 STRETCH, STRETCH_FREE = 1.5, 30  # a job may pass its --gb by this factor while this % of memory is free
@@ -125,7 +128,12 @@ class Tree:
 
 
 def say(text):
-    print(f"job: {text}", file=sys.stderr, flush=True)
+    """To stderr if there is one (not 2>&-) and somebody reads it; the job goes on either way."""
+    try:
+        if sys.stderr:
+            os.write(sys.stderr.fileno(), f"job: {text}\n".encode())
+    except (OSError, ValueError):
+        pass
 
 
 class Pool:
@@ -352,14 +360,19 @@ def status(as_json):
     if not as_json:
         show(here)
         sys.stdout.flush()
-    there = None if ON_MINI or os.environ.get("JOB_MINI") == "off" else mini().status()
+    there = None
+    if not ON_MINI and os.environ.get("JOB_MINI") != "off":
+        try:
+            there = mini().status()
+        except Exception as e:  # the laptop's half stands on its own
+            there = {"machine": "mini", "reachable": False, "error": f"{type(e).__name__}: {e}"}
     if as_json:
         print(json.dumps({"machines": [here] + [there] * bool(there)}))
     elif there and there["reachable"]:
         print(f"On the Mini ({there['disk_free_gb']} GB of disk free):")
         show(there, "  ")
     elif there:
-        print("Mini: unreachable")
+        print("Mini: " + there.get("error", "unreachable"))
 
 
 def mini():
@@ -407,6 +420,12 @@ def main():
         sys.exit(f"job: --gb {gb:g} is more than the {have_gb:g} GB of the job this runs inside; put --gb on the outer one" if 0 < have_gb < gb
                  else f"job: --gb must be above 0 and at most {top}")
     # Memory before cores, everywhere: whoever waits for memory holds no cores, so the two queues can't deadlock.
+    if ON_MINI and not (have_cores or have_gb):  # job_mini.py's agent, whose ID that is, started this: stop when it dies
+        def orphaned():
+            while os.getppid() == int(ON_MINI):
+                time.sleep(0.5)
+            os.kill(os.getpid(), signal.SIGTERM)
+        threading.Thread(target=orphaned, daemon=True).start()
     booked, held, grow, t0, start = 0, [], None, time.time(), time.strftime("%Y-%m-%d %H:%M")
     if not have_gb:
         booked, pool = to_book(k, gb, top), memory()
@@ -527,11 +546,12 @@ def selftest():
         b.send_signal(signal.SIGCONT)
         assert b.wait(10) == 0 and c.wait(10) == 0 and not cut, "a new request cut the line"
         # The Mini's rule: past its booking only into GB nobody booked.
+        me = str(os.getpid())
         big = ("job", "--gb", "1", "--", py, "-c", hog.format(mb=1250, s=1.5))
-        assert go(*big, JOB_ON_MINI="1")[0] == 0
+        assert go(*big, JOB_ON_MINI=me)[0] == 0
         a = start("job", "--gb", "7", "--", "sleep", "20")
         until(lambda: booked()[1] == 7)
-        code, _, err = go(*big, JOB_ON_MINI="1")
+        code, _, err = go(*big, JOB_ON_MINI=me)
         assert code == 137 and "other jobs have booked" in err, (code, err)
         a.terminate()
         a.wait(10)
@@ -543,7 +563,7 @@ def selftest():
         assert w.poll() is None
         h.stdin.close()
         assert h.wait(10) == 0 and w.wait(10) == 0 and booked() == (0, 0)
-    signal.alarm(240)
+    signal.alarm(400)
     mini().selftest(job)
     print("job: selftest ok")
 
