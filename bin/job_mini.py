@@ -137,7 +137,13 @@ def agent():
     global THERE
     THERE = h["there"]
     os.umask(0o077)  # CMD gets the usual 022; ~/mini_jobs itself is for this user only
-    globals()["on_mini_" + h["do"]](h, os.path.join(os.path.expanduser("~"), "mini_jobs"))
+    try:
+        globals()["on_mini_" + h["do"]](h, os.path.join(os.path.expanduser("~"), "mini_jobs"))
+    except Exception:
+        if h["do"] != "run":
+            raise
+        sys.excepthook(*sys.exc_info())
+        os._exit(1)  # a normal exit aborts here: Watch's thread holds stdin's lock
 
 
 def reply(obj):
@@ -1342,12 +1348,14 @@ def hint(w):
         return p.communicate(timeout=20)[1]
     code, _, err = w.go("--", "true", to=None)
     assert code == 0 and "--auto" not in err, err
-    w.fill(None, "4")
+    full = w.fill(None, "4")
     assert "start it with job --auto" in waits("--", "true")
     for args, kw in ((("--", "claude", "-p"), {}), (("--", "true"), {"JOB_TEST_MINI": "", "JOB_MINI": "nobody@localhost.invalid"})):
         assert "--auto" not in waits(*args, **kw), args
-    w.fill("--mini", "8")
+    there = w.fill("--mini", "8")
     assert "--auto" not in waits("--", "true")
+    end(full)
+    end(there)
 
 
 def half_missing(w):
@@ -1367,6 +1375,15 @@ def agent_dies(w):
     w.until(lambda: not w.running(w.mark + "agent"), 8)
     err = p.communicate(timeout=40)[1]
     assert p.returncode == CUT and "Nothing is running there now" in err, (p.returncode, err)
+
+
+def agent_fails(w):
+    """The agent of a run hitting an error of its own ends with a message, not a Python crash (a window on that Mac's screen)."""
+    p = w.start("--", "python3", "-c", NAP.replace("60", "4"), w.mark + "fails")
+    w.until(lambda: w.running(w.mark + "fails"))
+    shutil.rmtree(glob.glob(f"{w.home}/mini_jobs/projects/proj-*/runs/*")[0])
+    err = p.communicate(timeout=40)[1]
+    assert "FileNotFoundError" in err and "Fatal Python error" not in err and p.returncode not in (0, None), (p.returncode, err)
 
 
 def cleaning(w):
@@ -1584,7 +1601,7 @@ def bad_config(w):
     assert text.returncode == 0 and "of 4 held" in text.stdout and "helpers: " in text.stdout, text
 
 
-CASES = (no_config, limits, choosing, dropped, many_status, bad_config, links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, hint, half_missing, agent_dies, cleaning, cleaning_race)
+CASES = (no_config, limits, choosing, dropped, many_status, bad_config, links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, hint, half_missing, agent_dies, agent_fails, cleaning, cleaning_race)
 
 
 def whole_runs(w):
