@@ -1,4 +1,5 @@
-"""job --mini and --auto: run CMD on the Mac Mini, from a copy of the project. bin/job loads this only for those two, --status and --selftest.
+"""job --mini, --on and --auto: run CMD on a helper (the Mac Mini, or another Mac listed in helpers.json), from a copy of the project. bin/job
+loads this only for those three, --status, the hint of a waiting job and --selftest. "The Mini" below is whichever helper was chosen.
 
 The same source runs on both machines: the laptop pipes it over ssh to the Mini's /usr/bin/python3 (3.9), which calls
 agent(). One connection each: sync (copy what changed, make a run folder), run (build the Python environment, then
@@ -15,6 +16,7 @@ a local package, or keep what another job installed. runs/ID/lock is held by the
 
 On the Mini, job starts a gate that says it has its places and waits for the laptop's go before CMD. --auto takes the laptop at once
 when it is free; otherwise it queues on both, and the first to grant gets the job while the other place is given up.
+With several helpers it asks them all for their status first and queues on one, best_first(); the next is tried only while CMD has not been told to go.
 AUTO_SEND is the most --auto copies (about 40 seconds at the 13 MB a second measured on Wi-Fi); over it the job stays here.
 
 While CMD runs the laptop writes a byte every BEAT seconds. When they stop for LOST seconds, or the connection
@@ -23,7 +25,10 @@ Guarded by `job --selftest`, which plays the Mini in a temporary home folder on 
 """
 import ctypes, fcntl, filecmp, glob, hashlib, json, os, re, select, shutil, signal, subprocess, sys, threading, time
 
-CORES, POOL_GB, MIN_DISK, MAX_SEND, KEEP_DAYS = 8, 9, 15e9, 5e9, 7
+MIN_DISK, MAX_SEND, KEEP_DAYS = 15e9, 5e9, 7
+MINI = {"name": "mini", "ssh": "petermacmini@petermacmini", "cores": 8, "gb": 9}  # the one helper when there is no helpers.json
+HELPERS = os.environ.get("JOB_TEST_HELPERS") or "~/.config/job/helpers.json"
+THERE = "the Mini"  # in the agent: what the laptop calls the machine it runs on
 AUTO_SEND = float(os.environ.get("JOB_TEST_AUTO_SEND") or 500e6)
 LOST = float(os.environ.get("JOB_TEST_LOST") or 45)
 BEAT = min(5, LOST / 4)
@@ -129,6 +134,8 @@ def outside(cmd, root, cwd):
 
 def agent():
     h = json.loads(sys.stdin.buffer.readline())
+    global THERE
+    THERE = h["there"]
     os.umask(0o077)  # CMD gets the usual 022; ~/mini_jobs itself is for this user only
     globals()["on_mini_" + h["do"]](h, os.path.join(os.path.expanduser("~"), "mini_jobs"))
 
@@ -237,7 +244,7 @@ def on_mini_sync(h, home):
     need = [i for i, (rel, size, mode, tag) in enumerate(h["files"]) if index.get(rel) != [tag, mode] or not os.path.isfile(f"{base}/{rel}")]
     disk, size = shutil.disk_usage(home).free, sum(h["files"][i][1] for i in need)
     if disk - size < h["min_disk"]:
-        return reply({"refuse": f"the Mini has {disk / 1e9:.0f} GB of disk free and this sends {size / 1e9:.1f} GB; {h['min_disk'] / 1e9:.0f} GB must stay free"})
+        return reply({"refuse": f"{THERE} has {disk / 1e9:.0f} GB of disk free and this sends {size / 1e9:.1f} GB; {h['min_disk'] / 1e9:.0f} GB must stay free"})
     reply({"need": need})
     for i in need:
         rel, left, mode, tag = h["files"][i]
@@ -294,9 +301,9 @@ def python_env(h, made, top, folder, env, watch):
         return on_dev(made, env, watch)
     uv = shutil.which("uv", path=env["PATH"])
     if not uv:
-        return None, "uv is not on the Mini"
+        return None, f"uv is not on {THERE}"
     source = "uv.lock" if "uv.lock" in have else " and ".join(have)
-    say(f"making its Python environment on the Mini from {source}")
+    say(f"making its Python environment on {THERE} from {source}")
     python = ["--python", h["python"]] if not os.path.isfile(f"{d}/.python-version") else []
     files = have
     if have == ["poetry.lock"]:
@@ -325,9 +332,9 @@ def on_dev(made, env, watch):
     """An environment that sees everything in the Mini's `dev` one and has its commands, while pip installs into this one."""
     dev = os.path.join(os.path.expanduser("~"), ".pyenv/versions/dev")
     if not os.path.exists(f"{dev}/bin/python"):
-        return None, "the Mini has no `dev` Python environment; give the project a requirements.txt"
+        return None, f"{THERE} has no `dev` Python environment; give the project a requirements.txt"
     if watch([f"{dev}/bin/python", "-m", "venv", "--without-pip", made], env, made[:-4]):
-        return None, "could not make a Python environment on the Mini (the message is above)"
+        return None, f"could not make a Python environment on {THERE} (the message is above)"
     if watch.gone:
         return None, "stopped"
     with open(glob.glob(f"{made}/lib/python*/site-packages")[0] + "/dev.pth", "w") as f:
@@ -344,7 +351,7 @@ def on_dev(made, env, watch):
             os.chmod(dst, 0o755)
         else:
             os.symlink(src, dst)
-    return "the Mini's `dev` environment", None
+    return f"{THERE}'s `dev` environment", None
 
 
 class Watch:
@@ -403,8 +410,8 @@ class Watch:
             proc.wait()
 
 
-def pool_env(home):
-    return {"JOB_DIR": f"{home}/pool", "JOB_POOL_CORES": str(CORES), "JOB_POOL_GB": str(POOL_GB), "JOB_ON_MINI": str(os.getpid())}
+def pool_env(h, home):
+    return {"JOB_DIR": f"{home}/pool", "JOB_POOL_CORES": str(h["pool"][0]), "JOB_POOL_GB": str(h["pool"][1]), "JOB_ON_MINI": str(os.getpid())}
 
 
 def on_mini_run(h, home):
@@ -421,7 +428,7 @@ def on_mini_run(h, home):
         "LANG": "en_US.UTF-8", "TMPDIR": tmp, "PATH": f"{tools}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         "PYTHONUNBUFFERED": "1", "XDG_CACHE_HOME": f"{home}/cache", "MPLCONFIGDIR": f"{home}/cache/matplotlib",
         "UV_CACHE_DIR": f"{home}/uv/cache", "UV_PYTHON_INSTALL_DIR": f"{home}/uv/python", "UV_PYTHON_INSTALL_BIN": "0",
-        "JOB_SESSION": h["session"] or "", "JOB_FOLDER": h["folder"], **pool_env(home)})
+        "JOB_SESSION": h["session"] or "", "JOB_FOLDER": h["folder"], **pool_env(h, home)})
     made = f"{run}/env"
     source, why = python_env(h, made, top, folder, env, watch)
     out = {"env": source}
@@ -478,11 +485,11 @@ def on_mini_back(h, home):
 
 def on_mini_status(h, home):
     jobs = sorted((f"{home}/bin/{v}/job" for v in os.listdir(f"{home}/bin")), key=os.path.getmtime) if os.path.isdir(f"{home}/bin") else []
-    facts = {"machine": "mini", "cores": CORES, "cores_held": 0, "gb": POOL_GB, "gb_booked": 0, "free_percent": None, "jobs": []}
+    facts = {"cores": h["pool"][0], "cores_held": 0, "gb": h["pool"][1], "gb_booked": 0, "free_percent": None, "jobs": []}
     if jobs:
-        r = subprocess.run(["/usr/bin/python3", jobs[-1], "--status", "--json"], env=dict(os.environ, **pool_env(home)), stdout=subprocess.PIPE, check=True)
+        r = subprocess.run(["/usr/bin/python3", jobs[-1], "--status", "--json"], env=dict(os.environ, **pool_env(h, home)), stdout=subprocess.PIPE, check=True)
         facts = json.loads(r.stdout)["machines"][0]
-    reply(dict(facts, machine="mini", reachable=True, disk_free_gb=round(shutil.disk_usage(os.path.expanduser("~")).free / 1e9)))
+    reply(dict(facts, machine=h["name"], reachable=True, disk_free_gb=round(shutil.disk_usage(os.path.expanduser("~")).free / 1e9)))
 
 
 # ---- on the laptop ----
@@ -492,19 +499,42 @@ class Stop(Exception):
 
 
 class Refuse(Exception):
-    """This job can't go to the Mini; the text says why."""
+    """This job can't go to that helper; the text says why."""
 
     def __init__(self, text, code=REFUSED):
         super().__init__(text)
         self.code = code
 
 
+class Nowhere(Refuse):
+    """No helper could take it: the reason is the job or the project."""
+
+
 class LaptopFirst(Exception):
-    """--auto: the laptop granted its places before the Mini did."""
+    """--auto: the laptop granted its places before the helper did."""
+
+
+def helpers():
+    """The machines that take jobs, in order of preference: helpers.json, or without one the Mini. JOB_MINI replaces the Mini's address."""
+    path, found = os.path.expanduser(HELPERS), [MINI]
+    if os.path.lexists(path):
+        try:
+            found = read_json(path)
+        except (OSError, ValueError) as e:
+            raise Refuse(f"can't read {HELPERS}: {e}")
+
+        def good(h):
+            return isinstance(h, dict) and set(h) == set(MINI) and all(type(h[k]) is type(MINI[k]) for k in MINI) and \
+                re.fullmatch(r"\w[\w-]*", h["name"]) and h["name"] != "laptop" and re.fullmatch(r"[^\s-]\S*", h["ssh"]) and h["cores"] > 0 and h["gb"] > 0
+        if not isinstance(found, list) or not found or not all(map(good, found)) or len({h["name"] for h in found}) < len(found):
+            raise Refuse(f'{HELPERS} must be a list like [{{"name": "spare", "ssh": "user@host", "cores": 12, "gb": 16}}]: those four, '
+                         "whole numbers above 0, each name once and not \"laptop\"")
+    return [h | {"there": "the Mini" if h["name"] == "mini" else h["name"],
+                 "ssh": h["name"] == "mini" and os.environ.get("JOB_MINI") or h["ssh"]} for h in found]
 
 
 class Here:
-    """--auto's place in the laptop's queues, held by a small child so that waiting there and on the Mini can go on together."""
+    """--auto's place in the laptop's queues, held by a small child so that waiting there and on a helper can go on together."""
 
     def __init__(self, job, k, booked):
         self.got, self.lock, owner = None, threading.Lock(), os.getpid()
@@ -548,12 +578,12 @@ class Here:
 
 
 class Remote:
-    """One agent on the Mini. ssh gets its own session, so Ctrl-C reaches only us, and its stdin closes when we die.
+    """One agent on a helper. ssh gets its own session, so Ctrl-C reaches only us, and its stdin closes when we die.
     It is killed after `limit` seconds, or once the laptop grants --auto's place (`here`), so nothing below can block past either."""
 
-    def __init__(self, header, stdout=subprocess.PIPE, stderr=None, wait=8, compress=False, limit=None, here=None):
+    def __init__(self, helper, header, stdout=subprocess.PIPE, stderr=None, wait=8, compress=False, limit=None, here=None):
         ssh = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={wait}", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
-               "-o", f"Compression={'yes' if compress else 'no'}", os.environ.get("JOB_MINI") or "petermacmini@petermacmini", BOOT]
+               "-o", f"Compression={'yes' if compress else 'no'}", helper["ssh"], BOOT]
         fake = os.environ.get("JOB_TEST_MINI")  # the selftest's: a home folder on this machine
         self.p = subprocess.Popen(["sh", "-c", BOOT] if fake else ssh, env=os.environ | {"HOME": fake} if fake else None,
                                   stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=True)
@@ -568,6 +598,7 @@ class Remote:
             self.guard.start()
         with open(os.path.realpath(__file__), "rb") as f:
             source = f.read()
+        header = header | {"there": helper["there"], "pool": [helper["cores"], helper["gb"]]}
         self.send(b"%d\n" % len(source) + source + json.dumps(header).encode() + b"\n")
 
     def send(self, data):
@@ -616,19 +647,19 @@ class Upload:
 
 
 def collect(root, sends, git):
-    """({rel: signature}, [(rel, mode)...], names left out, linked folders skipped) of what goes to the Mini."""
+    """({rel: signature}, [(rel, mode)...], names left out, linked folders skipped) of what goes to a helper."""
     names = []
     if git:
         r = subprocess.run(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True)
         if r.returncode:
-            raise Refuse(f"git could not list this project's files: {r.stderr.decode().strip()}")
+            raise Nowhere(f"git could not list this project's files: {r.stderr.decode().strip()}")
         names = [os.fsdecode(n) for n in r.stdout.split(b"\0") if n]
     for s in sends:
         path = os.path.join(root, s)
         if not os.path.exists(path):
-            raise Refuse(f"--send {s}: no such file or folder")
+            raise Nowhere(f"--send {s}: no such file or folder")
         if not (os.path.realpath(path) + "/").startswith(root + "/"):
-            raise Refuse(f"--send {s} is a link to {os.path.realpath(path)}, outside the project")
+            raise Nowhere(f"--send {s} is a link to {os.path.realpath(path)}, outside the project")
         if os.path.isfile(path):
             names.append(s)
         for d, dirs, files in os.walk(path):
@@ -655,7 +686,7 @@ def collect(root, sends, git):
 
 
 def place(root, rel, stage, seen, run):
-    """Put one file from the Mini into the project: 'wrote', 'same', or the name it was saved under beside the laptop's."""
+    """Put one file from the helper into the project: 'wrote', 'same', or the name it was saved under beside the laptop's."""
     path = os.path.join(root, rel)
     up, dst = os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
 
@@ -687,7 +718,7 @@ def some(names):
 
 
 def parse(opts):
-    o, opts = {"--cores": 1, "--gb": None, "--send": [], "--back": [], "--big": False}, list(opts)
+    o, opts = {"--cores": 1, "--gb": None, "--send": [], "--back": [], "--big": False, "--on": None}, list(opts)
     while opts:
         k = opts.pop(0)
         if k in ("--mini", "--auto"):
@@ -697,11 +728,11 @@ def parse(opts):
         elif k in o and opts:
             v = opts.pop(0)
             try:
-                o[k] = o[k] + [v] if k in ("--send", "--back") else (int if k == "--cores" else float)(v)
+                o[k] = o[k] + [v] if k in ("--send", "--back") else {"--on": str, "--cores": int}.get(k, float)(v)
             except ValueError:
                 raise Refuse(f"{k} needs a number")
         else:
-            raise Refuse(f"{k} does not go with --mini or --auto, or needs a value (job --help)")
+            raise Refuse(f"{k} does not go with --mini, --on or --auto, or needs a value (job --help)")
     return o
 
 
@@ -713,14 +744,22 @@ def main(job, opts, cmd):
         o = parse(opts)
         if not cmd:
             raise Refuse("no command after --")
+        if "--on" in opts and ("--auto" in opts or "--mini" in opts or opts.count("--on") > 1):
+            raise Refuse("use one of --auto, --mini and --on NAME")
         if "--auto" not in opts:
+            name = o["--on"] or "mini"
+            those = {h["name"]: h for h in helpers()}
+            if name not in those:
+                raise Refuse(f"no helper is called {name}, only {some(list(those))} ({HELPERS})")
             for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 signal.signal(s, stop)
-            return mini(job, o, cmd, None, "--mini asked for it")
+            return mini(job, o, cmd, None, f"--on {name} asked for it" if o["--on"] else "--mini asked for it", those[name])
         k, gb, top = o["--cores"], o["--gb"], job.memory().size
         if os.environ.get("JOB_GB") or os.environ.get("JOB_CORES"):  # inside another job: that one's limits, that one's machine
             sys.argv[1:] = ["--cores", str(k), *(["--gb", f"{gb:g}"] if gb else []), "--", *cmd]
             return job.main()
+        those = helpers()
+        away = those[0]["there"] if len(those) == 1 else "the helpers"
         if gb is not None and not 0 < gb <= top:
             raise Refuse(f"--gb must be above 0 and at most {top}")
         booked, t0, start = job.to_book(k, gb, top), time.time(), time.strftime("%Y-%m-%d %H:%M")
@@ -734,13 +773,13 @@ def main(job, opts, cmd):
             for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 signal.signal(s, stop)
             try:
-                return mini(job, o, cmd, here, "the laptop is full")
+                return overflow(job, o, cmd, here, those)
             except LaptopFirst:
-                why = "it had room before the Mini did"
+                why = f"it had room before {away} did"
             except Refuse as e:
                 why = str(e)
                 if here.ready() is None:
-                    say(f"waiting for room on the laptop, not the Mini: {why}")
+                    say(f"waiting for room on the laptop, not {away}: {why}")
             granted = here.ready(None)
         env = os.environ | {"JOB_CORES": str(granted), "JOB_GB": f"{gb or min(job.DEFAULT_GB, top):g}"}
         row = {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": granted, "gb": float(env["JOB_GB"]),
@@ -756,46 +795,95 @@ def main(job, opts, cmd):
             here.cancel()
 
 
-def mini(job, o, cmd, here, why):
-    """Run it on the Mini and return the exit code. With `here` (--auto), raise LaptopFirst if the laptop grants first."""
-    k, gb = o["--cores"], o["--gb"]
-    if not 1 <= k <= CORES:
-        raise Refuse(f"--cores {k}: the Mini's jobs share {CORES} cores")
-    if gb is not None and not 0 < gb <= POOL_GB:
-        raise Refuse(f"--gb {gb:g}: the Mini's jobs share {POOL_GB} GB (more pushes it into swap and slows its scheduled jobs)")
+def check_size(o, helper):
+    k, gb, there = o["--cores"], o["--gb"], helper["there"]
+    if not 1 <= k <= helper["cores"]:
+        raise Refuse(f"--cores {k}: {there}'s jobs share {helper['cores']} cores")
+    if gb is not None and not 0 < gb <= helper["gb"]:
+        raise Refuse(f"--gb {gb:g}: {there}'s jobs share {helper['gb']} GB (more pushes it into swap" + (" and slows its scheduled jobs)" if there == "the Mini" else ")"))
+
+
+def has_room(f, k, booked):
+    return f["reachable"] and f["cores"] - f["cores_held"] >= k and f["gb"] - f["gb_booked"] >= booked
+
+
+def best_first(job, o, those, facts):
+    """The helpers that answered: those with room now, then the others, each in list order."""
+    up = [(h, f) for h, f in zip(those, facts) if f["reachable"]]
+    return [h for h, f in sorted(up, key=lambda x: not has_room(x[1], o["--cores"], job.to_book(o["--cores"], o["--gb"], x[0]["gb"])))]
+
+
+def overflow(job, o, cmd, here, those):
+    """--auto with the laptop full: race it against one helper, and the next only if that one failed before CMD's go.
+    mini() raises Refuse only before the go, so CMD never starts twice. A single helper is not asked for its status first."""
+    fit, whys = [], []
+    for h in those:
+        try:
+            check_size(o, h)
+            fit.append(h)
+        except Refuse as e:
+            whys.append(str(e))
+    if len(fit) > 1:
+        facts = ask(fit, here)
+        if here.ready():
+            raise LaptopFirst
+        whys += [f"{h['there']} is unreachable" for h, f in zip(fit, facts) if not f["reachable"]]
+        fit = best_first(job, o, fit, facts)
+    for i, h in enumerate(fit):
+        try:
+            return mini(job, o, cmd, here, "the laptop is full", h)
+        except Nowhere:
+            raise
+        except Refuse as e:
+            whys.append(str(e))
+            if fit[i + 1:]:
+                say(f"{e}; trying {fit[i + 1]['there']}")
+    raise Refuse("; ".join(whys))
+
+
+def project(o, cmd, there):
+    """What goes to the helper and how CMD reads there; Nowhere when no helper could run it."""
     if runs_claude(cmd):
-        raise Refuse("claude can't run on the Mini this way: its login does not work over ssh")
+        raise Nowhere(f"claude can't run on {there} this way: its login does not work over ssh")
     cwd, home = os.path.realpath(os.getcwd()), os.path.realpath(os.path.expanduser("~"))
     r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     root = os.path.realpath(r.stdout.strip()) if r.returncode == 0 else cwd
     git = r.returncode == 0 and not (home + "/").startswith(root + "/")
     root = root if git else cwd
     if (home + "/").startswith(root + "/"):
-        raise Refuse("run it from a project folder, not your home folder")
+        raise Nowhere("run it from a project folder, not your home folder")
 
     def inside(flag, p):
         for path in (os.path.normpath(os.path.join(cwd, os.path.expanduser(p))), os.path.realpath(os.path.expanduser(p))):
             if (path + "/").startswith(root + "/"):
                 return os.path.relpath(path, root)
-        raise Refuse(f"{flag} {p} is outside the project {root}")
+        raise Nowhere(f"{flag} {p} is outside the project {root}")
     sends, back = [inside("--send", p) for p in o["--send"]], [inside("--back", p) for p in o["--back"]]
     shown = [a.replace(os.getcwd(), cwd) for a in cmd]
     bad = outside(shown, root, cwd)
     if bad:
-        raise Refuse(f"{bad} is a laptop path outside the project, so it is not on the Mini. Put it in {root} (and --send it if git ignores it)")
+        raise Nowhere(f"{bad} is a laptop path outside the project, so it is not on {there}. Put it in {root} (and --send it if git ignores it)")
     seen, files, left, links = collect(root, sends, git)
     total = sum(s[0] for s in seen.values())
     if total > MAX_SEND and not o["--big"]:
-        raise Refuse(f"the project is {total / 1e9:.1f} GB to send, over {MAX_SEND / 1e9:.0f} GB (--big allows it)")
+        raise Nowhere(f"the project is {total / 1e9:.1f} GB to send, over {MAX_SEND / 1e9:.0f} GB (--big allows it)")
     if left:
         say(f"NOT sent, because the name looks like a secret (a program that needs one won't find it there): {some(left)}")
     if links:
         say(f"NOT sent, because it links to a folder or out of the project: {some(links)}")
+    return cwd, root, back, shown, seen, files, left, total
+
+
+def mini(job, o, cmd, here, why, helper):
+    """Run it on that helper and return the exit code. With `here` (--auto), raise LaptopFirst if the laptop grants first."""
+    k, gb, there = o["--cores"], o["--gb"], helper["there"]
+    check_size(o, helper)
+    cwd, root, back, shown, seen, files, left, total = project(o, cmd, there)
     folder, tools = os.path.dirname(os.path.realpath(__file__)), {}
     for n in ("job", "job_mini.py"):
         with open(f"{folder}/{n}") as f:
             tools[n] = f.read()
-    tools["claude"] = "#!/bin/sh\necho 'job: claude can not run on the Mini this way: its login does not work over ssh' >&2\nexit 120\n"
+    tools["claude"] = f"#!/bin/sh\necho 'job: claude can not run on {there} this way: its login does not work over ssh' >&2\nexit 120\n"
     python = "%d.%d" % sys.version_info[:2]  # what runs here without a .venv; never the Mini's own old one
     for v in ("venv", ".venv"):
         if os.path.isfile(f"{root}/{v}/pyvenv.cfg"):
@@ -807,7 +895,7 @@ def mini(job, o, cmd, here, why):
            "project": re.sub(r"[^\w-]", "_", name)[:30] + "-" + hashlib.sha256(root.encode()).hexdigest()[:8]}
 
     # 1. Copy what changed.
-    r = Remote({"do": "sync", "tools": tools, "min_disk": float(os.environ.get("JOB_TEST_DISK") or MIN_DISK),
+    r = Remote(helper, {"do": "sync", "tools": tools, "min_disk": float(os.environ.get("JOB_TEST_DISK") or MIN_DISK),
                 "files": [[rel, seen[rel][0], mode, seen[rel]] for rel, mode in files], **ids}, compress=True, wait=4 if here else 8, here=here)
     try:
         a = r.answer()
@@ -815,8 +903,8 @@ def mini(job, o, cmd, here, why):
             need = [files[i][0] for i in a["need"]]
             size = sum(seen[n][0] for n in need)
             if here and size > AUTO_SEND:
-                raise Refuse(f"{size / 1e6:.0f} MB would have to be sent to the Mini first, over --auto's {AUTO_SEND / 1e6:.0f}")
-            say(f"sending {len(need)} of {len(files)} files, {size / 1e6:.1f} of {total / 1e6:.1f} MB, to the Mini" + (" (it has the rest)" if len(need) < len(files) else ""))
+                raise Refuse(f"{size / 1e6:.0f} MB would have to be sent to {there} first, over --auto's {AUTO_SEND / 1e6:.0f}")
+            say(f"sending {len(need)} of {len(files)} files, {size / 1e6:.1f} of {total / 1e6:.1f} MB, to {there}" + (" (it has the rest)" if len(need) < len(files) else ""))
             for rel in need:
                 with open(f"{root}/{rel}", "rb") as f:
                     if not copy_bytes(f, Upload(r), seen[rel][0]):
@@ -826,16 +914,16 @@ def mini(job, o, cmd, here, why):
             raise LaptopFirst
         if a is None:
             if r.p.returncode == 255:
-                raise Refuse("the Mini is unreachable" + ("" if here else ". Nothing ran, here or there"), UNREACHABLE)
-            raise Refuse("the copy to the Mini failed (its message is above)")
+                raise Refuse(f"{there} is unreachable" + ("" if here else ". Nothing ran, here or there"), UNREACHABLE)
+            raise Refuse(f"the copy to {there} failed (its message is above)")
         if "refuse" in a:
             raise Refuse(a["refuse"])
     finally:
         r.end()
 
     # 2. Queue there, and run it once granted.
-    start, limit = time.strftime("%Y-%m-%d %H:%M"), gb or min(job.DEFAULT_GB, POOL_GB)
-    r = Remote({"do": "run", "cmd": shown, "root": root, "cores": k, "gb": gb, "python": python, "lost": LOST, "folder": os.getcwd(),
+    start, limit = time.strftime("%Y-%m-%d %H:%M"), gb or min(job.DEFAULT_GB, helper["gb"])
+    r = Remote(helper, {"do": "run", "cmd": shown, "root": root, "cores": k, "gb": gb, "python": python, "lost": LOST, "folder": os.getcwd(),
                 "session": job.session_tag(os.environ), **ids}, stdout=None, stderr=subprocess.PIPE, here=here)
     tail, granted, over = bytearray(), threading.Event(), threading.Event()
 
@@ -861,21 +949,21 @@ def mini(job, o, cmd, here, why):
     try:
         while not granted.wait(0.1) and r.p.poll() is None:
             if here and here.ready():
-                raise LaptopFirst  # the lost connection takes it out of the Mini's queue
+                raise LaptopFirst  # the lost connection takes it out of the helper's queue
             if not waiting and time.time() - t0 > 4 and b"making its Python" not in tail:
                 waiting = True
-                say(f"waiting for {k} core{'s' * (k > 1)} and memory on {'either machine' if here else 'the Mini'} (job --status)")
+                say(f"waiting for {k} core{'s' * (k > 1)} and memory on {('either machine' if there == 'the Mini' else 'the laptop or ' + there) if here else there} (job --status)")
         r.unguard()
         if here and here.ready():
             raise LaptopFirst
         if granted.is_set():
             if here:
                 here.cancel()
-            say(f"running on the Mini ({k} core{'s' * (k > 1)}, {limit:g} GB): {why}")
+            say(f"running on {there} ({k} core{'s' * (k > 1)}, {limit:g} GB): {why}")
             r.send(b"g")
         elif here:
             pumping.join(3)
-            raise Refuse("the connection to the Mini dropped" if r.p.returncode == 255 else "the Mini could not prepare it (its message is above)")
+            raise Refuse(f"the connection to {there} dropped" if r.p.returncode == 255 else f"{there} could not prepare it (its message is above)")
         r.p.wait()
     except (LaptopFirst, Refuse):
         over.set()
@@ -886,7 +974,7 @@ def mini(job, o, cmd, here, why):
         r.unguard()
         for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(s, signal.SIG_IGN)
-        say("stopping it on the Mini")
+        say(f"stopping it on {there}")
         r.close()
         try:
             r.p.wait(25)
@@ -899,13 +987,13 @@ def mini(job, o, cmd, here, why):
     # 3. Ask how it ended and fetch what it wrote. After a dropped connection this also stops it.
     where = f"~/mini_jobs/projects/{ids['project']}/runs/{run}/tree"
     row = {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": k, "gb": limit,
-           "booked_gb": None, "waited_s": None, "ran_s": None, "peak_gb": None, "exit": CUT, "killed": None, "machine": "mini"}
+           "booked_gb": None, "waited_s": None, "ran_s": None, "peak_gb": None, "exit": CUT, "killed": None, "machine": helper["name"]}
     out, got, failed, wrote, same, beside = None, None, [], 0, 0, []
     stage = os.path.join(job.DIR, "mini", run)
     os.makedirs(stage, exist_ok=True)
     try:
         for _ in range(1 if stopped else 2):
-            r = Remote({"do": "back", "back": back, "only_stop": bool(stopped), **ids}, compress=True)
+            r = Remote(helper, {"do": "back", "back": back, "only_stop": bool(stopped), **ids}, compress=True)
             try:
                 out = r.answer() or out
                 if r.p.returncode is not None:
@@ -941,20 +1029,20 @@ def mini(job, o, cmd, here, why):
         if stopped:
             row["exit"] = 128 + stopped.args[0]
         job.record(row)
-    code = finish(out, got, stopped, r.p.returncode, where, tail, left, wrote, same, beside, failed)
-    job.ended("the Mini", row)
+    code = finish(out, got, stopped, r.p.returncode, where, tail, left, wrote, same, beside, failed, there)
+    job.ended(there, row)
     return code
 
 
-def finish(out, got, stopped, ssh, where, tail, left, wrote, same, beside, failed):
-    """Say how a run on the Mini ended, in the order that matters; the exit code."""
+def finish(out, got, stopped, ssh, where, tail, left, wrote, same, beside, failed, there):
+    """Say how a run on a helper ended, in the order that matters; the exit code."""
     if out is None and ssh != 255 and not stopped:
-        say(f"the Mini could not hand back the results (its message is above); they are in {where}")
+        say(f"{there} could not hand back the results (its message is above); they are in {where}")
         return NOT_BACK
-    lost = "" if stopped else "lost the connection to the Mini, or its side of the run died. "
+    lost = "" if stopped else f"lost the connection to {there}, or its side of the run died. "
     if stopped or out is None or out.get("still") or out.get("stopped"):
-        say(lost + (f"Nothing is running there now; what it had written is in {where} on the Mini" if out and not out.get("still") else
-                    f"Could not confirm that the job stopped; the Mini stops it by itself within {LOST:.0f} seconds. Its files are in {where}"))
+        say(lost + (f"Nothing is running there now; what it had written is in {where} on {there}" if out and not out.get("still") else
+                    f"Could not confirm that the job stopped; {there} stops it by itself within {LOST:.0f} seconds. Its files are in {where}"))
         return 128 + stopped.args[0] if stopped else CUT
     if out.get("refused"):
         say(f"not run: {out['refused']}")
@@ -966,27 +1054,44 @@ def finish(out, got, stopped, ssh, where, tail, left, wrote, same, beside, faile
     if m:
         mod = m[-1][0] or m[-1][1]
         hidden = [f for f in left if mod.split(".")[-1] in (os.path.splitext(p)[0] for p in f.split("/"))]
-        say(f"missing module on the Mini: {mod}. " + (f"{hidden[0]} was left out because of its name" if hidden else
+        say(f"missing module on {there}: {mod}. " + (f"{hidden[0]} was left out because of its name" if hidden else
             f"It ran with {out['env']}; " + ("give the project a requirements.txt that names it" if "`dev`" in out["env"] else "add it there") +
             ", or --send it if it is a file git ignores"))
     say(f"{wrote} file{'s' * (wrote != 1)} brought back" + (f", {same} already the same here" if same else "") + (f"; {out['deleted']} it deleted there are kept here" if out["deleted"] else ""))
     if beside:
-        say(f"these also exist here and were changed since, or not sent, so yours are untouched and the Mini's are beside them: {some(beside)}")
+        say(f"these also exist here and were changed since, or not sent, so yours are untouched and {there}'s are beside them: {some(beside)}")
     if out["links"]:
         say(f"not brought back, because it is a link to a folder or out of the project: {some(out['links'])}")
     failed = failed + [f"{b} (--back: not there, or a link)" for b in out["missing"]]
     if failed:
-        say(f"did NOT come back: {some(failed)}. The run's files are on the Mini in {where}")
+        say(f"did NOT come back: {some(failed)}. The run's files are on {there} in {where}")
     return out["exit"] or (NOT_BACK if failed else 0)
 
 
-def status():
-    """The Mini's facts for job --status, in at most 6 seconds."""
-    r = Remote({"do": "status"}, stderr=subprocess.DEVNULL, wait=3, limit=6)
+def status(helper, here=None):
+    """One helper's facts for job --status, in at most 6 seconds."""
+    r = Remote(helper, {"do": "status", "name": helper["name"]}, stderr=subprocess.DEVNULL, wait=3, limit=6, here=here)
     try:
-        return r.answer() or {"machine": "mini", "reachable": False}
+        return r.answer() or {"machine": helper["name"], "reachable": False}
     finally:
         r.end()
+
+
+def ask(those, here=None):
+    """status() of each helper, all at once, in their order. One that breaks is unreachable, with the error."""
+    out = [None] * len(those)
+
+    def one(i, h):
+        try:
+            out[i] = status(h, here)
+        except Exception as e:
+            out[i] = {"machine": h["name"], "reachable": False, "error": f"{type(e).__name__}: {e}"}
+    threads = [threading.Thread(target=one, args=x, daemon=True) for x in enumerate(those)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
 
 
 def selftest(path):
@@ -1029,6 +1134,7 @@ class World:
         os.makedirs(f"{self.proj}/sub")
         subprocess.run(["git", "init", "-q", self.proj], check=True)
         self.env = {k: v for k, v in os.environ.items() if k not in ("JOB_CORES", "JOB_GB", "JOB_MINI")} | {
+            "JOB_TEST_HELPERS": f"{d}/helpers.json",  # not there unless a case writes it
             "JOB_DIR": f"{d}/laptop", "JOB_TEST_MINI": self.home, "JOB_TEST_LOST": "3", "JOB_TEST_DISK": "0",
             "JOB_POOL_CORES": "4", "JOB_POOL_GB": "8", "CLAUDE_CODE_SESSION_ID": "ab12cd34-x"}
 
@@ -1302,7 +1408,183 @@ def cleaning_race(w):
     assert early == [None, None] and ends == [("b\n", 0)] * 2, (early, ends)
 
 
-CASES = (links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, hint, half_missing, agent_dies, cleaning, cleaning_race)
+class Network:
+    """Two pretend helpers, `old` (6 cores, 5 GB) and `mini` (8, 9), behind a pretend ssh that logs each connection's address and pid."""
+
+    def __init__(self, w):
+        self.w = w
+        w.put("../helpers.json", json.dumps([{"name": "old", "ssh": "me@old", "cores": 6, "gb": 5}, {"name": "mini", "ssh": "me@mini", "cores": 8, "gb": 9}]))
+        w.put("../bin/ssh", f"""#!/bin/sh
+for a; do to=$boot; boot=$a; done
+echo "$to $$" >> {w.d}/calls
+at={w.d}/${{to#*@}}
+[ -e $at.hangs ] && exec sleep 25
+[ -e $at.asleep ] && exit 255
+[ -e $at.dozes ] && mv $at.dozes $at.asleep
+HOME=$at exec sh -c "$boot"
+""")
+        os.chmod(f"{w.d}/bin/ssh", 0o755)
+        os.makedirs(f"{w.d}/old")
+        os.symlink(f"{w.home}/.pyenv", f"{w.d}/old/.pyenv")
+        os.symlink(w.home, f"{w.d}/petermacmini")
+        w.env.update({"JOB_TEST_MINI": "", "PATH": f"{w.d}/bin:{os.environ['PATH']}"})
+        self.cmd = ("--", "sh", "-c", f"echo x >> {w.d}/starts; echo $JOB_POOL_CORES")
+
+    def lines(self, name):
+        path = f"{self.w.d}/{name}"
+        return [x.split() for x in self.w.get(path).splitlines()] if os.path.exists(path) else []
+
+    def calls(self):
+        """The addresses since last asked."""
+        out = [to for to, _ in self.lines("calls")]
+        self.w.put("../calls", "")
+        return out
+
+    def drop(self, to):
+        os.kill(int([pid for t, pid in self.lines("calls") if t == to][-1]), signal.SIGKILL)
+
+    def mark(self, *names, on=True):
+        for n in names:
+            self.w.put(f"../{n}", "") if on else os.path.exists(f"{self.w.d}/{n}") and os.unlink(f"{self.w.d}/{n}")
+
+    def held(self):
+        return {m["machine"]: m.get("cores_held") for m in self.w.facts()}
+
+    def fill(self, name, cores):
+        p = self.w.start("--cores", cores, "--", "python3", "-c", NAP, self.w.mark + "fill", to=None) if name == "laptop" else \
+            self.w.start(name, "--cores", cores, "--", "python3", "-c", NAP, self.w.mark + "fill", to="--on")
+        self.w.until(lambda: self.held()[name] == int(cores))
+        return p
+
+    def auto(self, *args):
+        code, out, err = self.w.go(*args, *self.cmd, to="--auto")
+        assert code == 0, err
+        return out.strip(), err
+
+
+def end(p):
+    p.terminate()
+    p.wait(30)
+
+
+def no_config(w):
+    """Without helpers.json: the Mini at its usual address, 8 cores and 9 GB, and --auto makes no connection more than the run's three."""
+    n = Network(w)
+    os.unlink(f"{w.d}/helpers.json")
+    assert [(m["machine"], m["cores"], m["gb"]) for m in w.facts()] == [("laptop", 4, 8), ("mini", 8, 9)]
+    code, _, err = w.go("old", "--", "true", to="--on")
+    assert code == REFUSED and "only mini" in err, err
+    full = n.fill("laptop", "4")
+    n.calls()
+    where, err = n.auto()
+    assert where == "8" and n.calls() == ["petermacmini@petermacmini"] * 3, err
+    end(full)
+
+
+def limits(w):
+    """Each helper has its own limits and name, in runs, refusals, --status and --log."""
+    n = Network(w)
+    assert [(m["machine"], m["cores"], m["gb"]) for m in w.facts()] == [("laptop", 4, 8), ("old", 6, 5), ("mini", 8, 9)]
+    for args, to, cores, name in ((("old",), "--on", "6", "old"), (("mini",), "--on", "8", "the Mini"), ((), "--mini", "8", "the Mini")):
+        code, out, err = w.go(*args, *n.cmd, to=to)
+        assert (code, out.strip()) == (0, cores) and f"running on {name} (" in err and f"ran on {name}: " in err.split("\n")[-2], err
+        assert name == "the Mini" or "Mini" not in err, err
+    code, _, err = w.go("old", "--", "python3", "-c", "import zzz_nothing", to="--on")
+    assert code == 1 and "missing module on old: zzz_nothing. It ran with old's `dev` environment; give the project" in err, err
+    for args, why in ((("old", "--cores", "7"), "old's jobs share 6 cores"), (("old", "--gb", "6"), "old's jobs share 5 GB"),
+                      (("nope",), "only old, mini"), (("old", "--auto"), "use one of")):
+        code, _, err = w.go(*args, "--", "true", to="--on")
+        assert code == REFUSED and why in err, (args, code, err)
+    with open(f"{w.d}/laptop/runs.jsonl") as f:
+        assert [json.loads(x)["machine"] for x in f] == ["old", "mini", "mini", "old"]
+    log, text = (subprocess.run([w.path, a], env=w.env, capture_output=True, text=True).stdout for a in ("--log", "--status"))
+    assert "cores on old," in log and "cores on the Mini," in log and "On old (" in text and "On the Mini (" in text, (log, text)
+
+
+def choosing(w):
+    """--auto with the laptop full: the first helper with room, one that is asleep or too small passed over; CMD starts once each time."""
+    n = Network(w)
+    full = n.fill("laptop", "4")
+    assert n.auto()[0] == "6"
+    n.calls()
+    assert n.auto("--cores", "7")[0] == "8" and n.auto("--gb", "6")[0] == "8" and "me@old" not in n.calls()
+    busy = n.fill("old", "6")
+    assert n.auto()[0] == "8"
+    end(busy)
+    for state in ("old.asleep", "old.dozes"):  # asleep when asked; gone between its answer and the copy
+        n.mark(state)
+        where, err = n.auto()
+        assert where == "8" and ("old is unreachable; trying the Mini" in err) == (state == "old.dozes"), (state, err)
+        n.mark("old.asleep", on=False)
+    n.mark("old.asleep", "mini.asleep")
+    before = len(n.lines("starts"))
+    p = w.start(*n.cmd, to="--auto")
+    time.sleep(3)
+    assert p.poll() is None and before == len(n.lines("starts")) == 6
+    end(full)
+    out, err = p.communicate(timeout=30)
+    assert out == "4\n" and "waiting for room on the laptop, not the helpers: old is unreachable; the Mini is unreachable" in err, (out, err)
+    assert len(n.lines("starts")) == 7
+
+
+def dropped(w):
+    """A connection lost while queueing moves the job to the next helper; one lost after CMD started ends the job."""
+    n = Network(w)
+    fills = n.fill("laptop", "4"), n.fill("old", "6"), n.fill("mini", "8")
+    n.calls()
+    p = w.start(*n.cmd, to="--auto")
+    w.until(lambda: [c for c, _ in n.lines("calls")].count("me@old") == 3)  # its status, copy and run
+    time.sleep(3)
+    n.drop("me@old")
+    w.until(lambda: [c for c, _ in n.lines("calls")].count("me@mini") == 3)
+    time.sleep(2)
+    assert p.poll() is None and not n.lines("starts")
+    end(fills[2])
+    out, err = p.communicate(timeout=30)
+    assert (p.returncode, out) == (0, "8\n") and "trying the Mini" in err and len(n.lines("starts")) == 1, (out, err)
+    end(fills[1])
+    n.calls()
+    p = w.start("--", "sh", "-c", f"echo x >> {w.d}/starts; sleep 50; echo {w.mark}cut", to="--auto")
+    w.until(lambda: len(n.lines("starts")) == 2)
+    n.drop("me@old")
+    err = p.communicate(timeout=40)[1]
+    assert p.returncode == CUT and "lost the connection to old" in err and "trying" not in err, (p.returncode, err)
+    assert len(n.lines("starts")) == 2 and n.calls().count("me@mini") == 1 and not w.alive(w.mark + "cut")
+    end(fills[0])
+
+
+def many_status(w):
+    """--status waits once for all helpers, and shows those that answered; the hint of a waiting job names the one with room."""
+    n = Network(w)
+    n.mark("old.hangs", "mini.hangs")
+    for up in ([True, False, False], [True, False, True]):
+        t = time.time()
+        assert [m["reachable"] for m in w.facts()] == up and time.time() - t < 9, time.time() - t
+        n.mark("mini.hangs", on=False)
+    n.mark("old.hangs", on=False)
+    full = n.fill("laptop", "4")
+    p = w.start("--", "true", to=None)
+    time.sleep(6)
+    end(p)
+    assert "old has room now" in p.stderr.read()
+    end(full)
+
+
+def bad_config(w):
+    """A bad helpers.json stops what needs it, by name, and never a plain job."""
+    one = {"name": "a", "ssh": "b", "cores": 1, "gb": 1}
+    for bad in ("{", "{}", "[]", "[1]", *(json.dumps(x) for x in ([one, one], [one | {"cores": "8"}], [one | {"gb": 0}], [one | {"name": "laptop"}],
+                                                               [one | {"ssh": "-oX"}], [{"name": "a"}]))):
+        w.put("../helpers.json", bad)
+        for to in (("--mini",), ("--auto",), ("--on", "a")):
+            code, out, err = w.go(*to, "--", "echo", "ran", to=None)
+            assert (code, out) == (REFUSED, "") and "helpers.json" in err, (bad, to, code, err)
+    assert w.go("--", "echo", "ran", to=None)[:2] == (0, "ran\n")
+    text = subprocess.run([w.path, "--status"], env=w.env, capture_output=True, text=True)
+    assert text.returncode == 0 and "of 4 held" in text.stdout and "helpers: " in text.stdout, text
+
+
+CASES = (no_config, limits, choosing, dropped, many_status, bad_config, links_here, links_there, modes, local_packages, installs, secrets, no_reader, laptop_frees, status_limit, hint, half_missing, agent_dies, cleaning, cleaning_race)
 
 
 def whole_runs(w):
