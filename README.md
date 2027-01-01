@@ -83,7 +83,7 @@ mkdir -p ~/.claude
 ln -sf ~/dev/dotfiles/claude/statusline.sh ~/.claude/statusline.sh
 # then in ~/.claude/settings.json: "statusLine": {"type": "command", "command": "~/.claude/statusline.sh"}
 mkdir -p ~/.local/bin
-ln -sf ~/dev/dotfiles/bin/job ~/.local/bin/job  # heavy jobs share the cores and memory, and are killed past their cap; --auto may run one on the Mac Mini (bin/job_mini.py); job --help
+ln -sf ~/dev/dotfiles/bin/job ~/.local/bin/job  # heavy jobs share the cores and memory, and are killed past their cap; --auto may run one on the Mini (bin/job_mini.py); job --help
 ln -sf ~/dev/dotfiles/bin/cpu-slots ~/.local/bin/cpu-slots  # old names: they only say to use job
 ln -sf ~/dev/dotfiles/bin/mem-cap ~/.local/bin/mem-cap
 ln -sf ~/dev/dotfiles/bin/sidecar ~/.local/bin/sidecar  # a Claude session for one job in its own window, in the same project; sidecar --help

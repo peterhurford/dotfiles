@@ -4,7 +4,7 @@
   job [--cores K] [--gb G] [--bg] -- CMD ARG...   run CMD once K cores (default 1) and its memory are free
   job --hold [--cores K] [--bg]                   hold K cores until stdin closes
   job --auto [--cores K] [--gb G] [--send PATH]... [--back PATH]... -- CMD ARG...
-                                                  the same, on whichever of the laptop and the Mac Mini has room first
+                                                  the same, on whichever of M5 and the Mini has room first
   job --mini ... [--big] -- CMD ARG...            on the Mini only, from a project folder
   job --on NAME ... [--big] -- CMD ARG...         the same, on the helper of that name in ~/.config/job/helpers.json
   job --status [--json]                           every machine: what is free, and each job's session, size and time
@@ -32,15 +32,15 @@ that spawned it passes 4 GB. SIGKILL on job itself leaves CMD running without a 
 
 Each run says on stderr where it runs and why when it starts, and the machine, time and peak memory when it ends.
 
---auto: this job may run on either machine. The laptop if its cores and memory are free now; else whichever grants
-them first. It stays on the laptop, and says why, when the Mini is unreachable or can't take it, or when over 500 MB would
-have to be sent first. --mini never runs CMD on the laptop: the Mini, or a message and an exit code.
+--auto: this job may run on either machine. M5 if its cores and memory are free now; else whichever grants
+them first. It stays on M5, and says why, when the Mini is unreachable or can't take it, or when over 500 MB would
+have to be sent first. --mini never runs CMD on M5: the Mini, or a message and an exit code.
 
 ~/.config/job/helpers.json lists the machines that take jobs, best first: [{"name": "spare", "ssh": "user@host", "cores": 12,
 "gb": 16}, ...], the last two being what jobs sent there share. Without the file there is one, `mini`, with 8 and 9; a bad file stops
---auto, --mini and --on, never a plain job. When the laptop is full, --auto asks every helper big enough at once and queues on one: the
+--auto, --mini and --on, never a plain job. When M5 is full, --auto asks every helper big enough at once and queues on one: the
 first in the list with room now, else the first that answered. If that one fails before CMD starts, the next is tried, once each, then the
-laptop. CMD never starts twice. All that follows holds for any helper.
+M5. CMD never starts twice. All that follows holds for any helper.
 
 On the Mini (bin/job_mini.py) CMD runs at low priority in a copy of the project; its output shows here as it comes and its
 exit code is returned. Jobs there share its cores and GB (8 and 9). The memory rules are the same, except
@@ -53,10 +53,10 @@ that going past a booking also needs GB nobody else booked, so all of them toget
     Mini's `dev`; what CMD installs goes there and is gone afterwards.
     Paths in CMD to a .venv, a python or the project become the Mini's. CMD gets no stdin and none of this shell's
     variables: -- env NAME=VALUE CMD.
-  Back: files CMD created or changed (not caches), and each --back path. A laptop file that changed since it was sent, or
+  Back: files CMD created or changed (not caches), and each --back path. An M5 file that changed since it was sent, or
     exists but was not sent, is never overwritten: the Mini's version lands beside it as NAME.mini-RUN. Nothing is deleted here,
     and nothing is written outside the project. Links to folders or out of the project don't come back; each is named.
-  Ctrl-C, a kill, or 45 seconds without contact (a sleeping laptop too) stops the job there. Runs stay in ~/mini_jobs 7 days.
+  Ctrl-C, a kill, or 45 seconds without contact (M5 asleep, too) stops the job there. Runs stay in ~/mini_jobs 7 days.
   Exit: CMD's own, or 120 refused, 121 the Mini is unreachable (nothing ran), 122 connection lost during the run,
     123 CMD succeeded but not every result came back.
 """
@@ -64,7 +64,7 @@ import ctypes, fcntl, json, math, os, re, select, signal, subprocess, sys, tempf
 
 GB, POLL, FLOOR_FREE, DEFAULT_GB = 1e9, 0.25, 10, int(os.environ.get("JOB_TEST_DEFAULT_GB") or 4)
 STRETCH, STRETCH_FREE = 1.5, 30  # a job may pass its --gb by this factor while this % of memory is free
-ON_MINI = os.environ.get("JOB_ON_MINI")  # started there by job --mini: the laptop's side does the talking
+ON_MINI = os.environ.get("JOB_ON_MINI")  # started there by job --mini: M5's side does the talking
 LOG_BYTES = 5e6  # runs.jsonl moves to runs.old.jsonl past this
 DIR = os.path.expanduser(os.environ.get("JOB_DIR", "~/.cache/job"))
 libc = ctypes.CDLL(None, use_errno=True)
@@ -246,7 +246,7 @@ def to_book(k, gb, top):
 
 
 def called(machine):
-    return "the Mini" if machine == "mini" else machine
+    return {"mini": "the Mini", "laptop": "M5", "old-laptop": "M3"}.get(machine, machine)  # old-laptop: M3's name in older log rows
 
 
 def ended(machine, row):
@@ -273,7 +273,7 @@ def run(cmd, env, nice, gb, booked, stretch=1, row=None, grow=None, why="plain j
     grow (the Mini's jobs): books more GB, up to the bytes given, and returns how many are held."""
     talk = row and not ON_MINI
     if talk:
-        say(f"running on the laptop ({row['cores']} core{'s' * (row['cores'] > 1)}, {gb:g} GB): {why}")
+        say(f"running on M5 ({row['cores']} core{'s' * (row['cores'] > 1)}, {gb:g} GB): {why}")
     def stop(sig, _):
         raise SystemExit(128 + sig)
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -318,7 +318,7 @@ def run(cmd, env, nice, gb, booked, stretch=1, row=None, grow=None, why="plain j
             row = row | {"ran_s": round(time.time() - t0), "peak_gb": round(peak / GB, 2), "exit": code, "killed": why}
             record(row)
             if talk:
-                ended("the laptop", row)
+                ended("M5", row)
 
 
 def hold(granted, owner):
@@ -376,7 +376,7 @@ def status(as_json):
         try:
             m = mini()
             there = m.ask(m.helpers())
-        except Exception as e:  # the laptop's half stands on its own
+        except Exception as e:  # M5's half stands on its own
             bad = type(e).__name__ == "Refuse"  # helpers.json
             there = [{"machine": "helpers" if bad else "mini", "reachable": False, "error": str(e) if bad else f"{type(e).__name__}: {e}"}]
     if as_json:
@@ -402,7 +402,7 @@ def suggest_mini(cmd, k, booked, waiting):
         m = mini()
         f = next((f for f in ([] if m.runs_claude(cmd) else m.ask(m.helpers())) if m.has_room(f, k, booked)), None)
         if f and waiting.is_set():
-            say(("the Mac Mini" if f["machine"] == "mini" else f["machine"]) + " has room now: if CMD needs only files in the project folder, stop this and start it with job --auto")
+            say(("the Mini" if f["machine"] == "mini" else f["machine"]) + " has room now: if CMD needs only files in the project folder, stop this and start it with job --auto")
     except Exception:
         pass
 
@@ -527,7 +527,7 @@ def selftest():
             code, _, err = go(old, "--", "true")
             assert code and "replaced by job" in err, err
         code, _, err = go("job", "--", "sh", "-c", "exit 7")
-        assert code == 7 and re.fullmatch(r"job: running on the laptop \(1 core, 4 GB\): .*\njob: ran on the laptop: \d s, peak memory .*\n", err), err
+        assert code == 7 and re.fullmatch(r"job: running on M5 \(1 core, 4 GB\): .*\njob: ran on M5: \d s, peak memory .*\n", err), err
         # Past the limit, one process or several workers together: all of them die.
         code, _, err = go("job", "--gb", "0.4", "--", py, "-c", hog.format(mb=700, s=20))
         assert code == 137 and "over its 0.6 GB limit" in err, err

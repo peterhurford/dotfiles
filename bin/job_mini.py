@@ -1,7 +1,7 @@
-"""job --mini, --on and --auto: run CMD on a helper (the Mac Mini, or another Mac listed in helpers.json), from a copy of the project. bin/job
+"""job --mini, --on and --auto: run CMD on a helper (the Mini, or another Mac listed in helpers.json), from a copy of the project. bin/job
 loads this only for those three, --status, the hint of a waiting job and --selftest. "The Mini" below is whichever helper was chosen.
 
-The same source runs on both machines: the laptop pipes it over ssh to the Mini's /usr/bin/python3 (3.9), which calls
+The same source runs on both machines: M5 pipes it over ssh to the Mini's /usr/bin/python3 (3.9), which calls
 agent(). One connection each: sync (copy what changed, make a run folder), run (build the Python environment, then
 bin/job with the Mini's own pools), back (what CMD wrote). Everything on the Mini is under ~/mini_jobs:
 
@@ -14,13 +14,13 @@ bin/job with the Mini's own pools), back (what CMD wrote). Everything on the Min
 Every run gets its own Python environment, runs/ID/env, removed when it ends: a shared one would link to another run's copy of
 a local package, or keep what another job installed. runs/ID/lock is held by the agent and by job, so a free lock means both are gone.
 
-On the Mini, job starts a gate that says it has its places and waits for the laptop's go before CMD. --auto takes the laptop at once
+On the Mini, job starts a gate that says it has its places and waits for M5's go before CMD. --auto takes M5 at once
 when it is free; otherwise it queues on both, and the first to grant gets the job while the other place is given up.
 With several helpers it asks them all for their status first and queues on one, best_first(); the next is tried only while CMD has not been told to go.
 AUTO_SEND is the most --auto copies (about 40 seconds at the 13 MB a second measured on Wi-Fi); over it the job stays here.
 
-While CMD runs the laptop writes a byte every BEAT seconds. When they stop for LOST seconds, or the connection
-closes, the Mini stops the job, so nothing is left running whatever happens to the laptop.
+While CMD runs M5 writes a byte every BEAT seconds. When they stop for LOST seconds, or the connection
+closes, the Mini stops the job, so nothing is left running whatever happens to M5.
 Guarded by `job --selftest`, which plays the Mini in a temporary home folder on this machine.
 """
 import ctypes, fcntl, filecmp, glob, hashlib, json, os, re, select, shutil, signal, subprocess, sys, tempfile, threading, time
@@ -28,13 +28,13 @@ import ctypes, fcntl, filecmp, glob, hashlib, json, os, re, select, shutil, sign
 MIN_DISK, MAX_SEND, KEEP_DAYS = 15e9, 5e9, 7
 MINI = {"name": "mini", "ssh": "petermacmini@petermacmini", "cores": 8, "gb": 9}  # the one helper when there is no helpers.json
 HELPERS = os.environ.get("JOB_TEST_HELPERS") or "~/.config/job/helpers.json"
-THERE = "the Mini"  # in the agent: what the laptop calls the machine it runs on
+THERE = "the Mini"  # in the agent: what M5 calls the machine it runs on
 AUTO_SEND = float(os.environ.get("JOB_TEST_AUTO_SEND") or 500e6)
 LOST = float(os.environ.get("JOB_TEST_LOST") or 45)
 BEAT = min(5, LOST / 4)
 REFUSED, UNREACHABLE, CUT, NOT_BACK = 120, 121, 122, 123  # exit codes of our own; anything else is CMD's
 JUNK = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store", ".venv", "venv"}
-ASIDE = ".mini-"  # NAME.mini-RUN is the Mini's version of a file the laptop also changed
+ASIDE = ".mini-"  # NAME.mini-RUN is the Mini's version of a file M5 also changed
 GRANTED = b"\x1djob granted\n"  # on the run's stderr, once it holds its cores and memory
 GATE = ': > "$0/granted"; until [ -e "$0/go" ]; do kill -0 $PPID 2>/dev/null || exit 1; sleep 0.1; done; exec nice -n 10 "$@"'
 BOOT = "/usr/bin/python3 -Iuc 'import sys; i=sys.stdin.buffer; exec(compile(i.read(int(i.readline())), \"job_mini\", \"exec\")); agent()'"
@@ -80,7 +80,7 @@ SECRET_WORDS += r"(?<![a-z])keys?\.(json|txt|ya?ml)$|(?<![a-z])cookies?\.(txt|js
 
 
 def secret(rel):
-    """Never leaves the laptop: any folder or file on the path with a name like these."""
+    """Never leaves M5: any folder or file on the path with a name like these."""
     return any(p in SECRET_NAMES or p.startswith((".env", "id_", ".oauth2")) or p.endswith(SECRET_ENDS) or re.search(SECRET_WORDS, p)
                for p in rel.lower().split("/"))
 
@@ -103,7 +103,7 @@ def runs_claude(cmd):
 
 
 def map_cmd(cmd, root, tree, bindir):
-    """Laptop paths in CMD to the Mini's: a .venv, pyenv or python path to the environment there, the project to its copy."""
+    """M5 paths in CMD to the Mini's: a .venv, pyenv or python path to the environment there, the project to its copy."""
     first, part = r"(?<![^\s'\"=;|&(])", r"[^\s'\"=;|&(]*"
     out = []
     for a in cmd:
@@ -117,7 +117,7 @@ def map_cmd(cmd, root, tree, bindir):
 
 
 def outside(cmd, root, cwd):
-    """The first path in CMD that is on this laptop, outside the project: it would not exist on the Mini."""
+    """The first path in CMD that is on M5, outside the project: it would not exist on the Mini."""
     for a in map_cmd(cmd, root, "/usr/tree", "/usr/env"):
         p = os.path.expanduser(a.split("=", 1)[-1] if a.startswith("-") else a)
         if not p.startswith(("/", "../")) and "/../" not in p:
@@ -258,7 +258,7 @@ def on_mini_sync(h, home):
         clear_way(f"{base}/{rel}")
         with open(f"{proj}/part", "wb") as f:
             while left:
-                signal.alarm(60)  # a laptop that vanished must not keep the project locked
+                signal.alarm(60)  # if M5 vanished, it must not keep the project locked
                 step = min(left, 1 << 20)
                 if not copy_bytes(sys.stdin.buffer, f, step):
                     return  # it changed its mind or is gone
@@ -362,7 +362,7 @@ def on_dev(made, env, watch):
 
 
 class Watch:
-    """Runs one command at a time, and stops it when the laptop goes quiet or this process is told to stop."""
+    """Runs one command at a time, and stops it when M5 goes quiet or this process is told to stop."""
 
     def __init__(self, run):
         self.beat, self.gone, self.run = time.monotonic(), False, run
@@ -499,7 +499,7 @@ def on_mini_status(h, home):
     reply(dict(facts, machine=h.get("name", "mini"), reachable=True, disk_free_gb=round(shutil.disk_usage(os.path.expanduser("~")).free / 1e9)))
 
 
-# ---- on the laptop ----
+# ---- on M5 ----
 
 class Stop(Exception):
     """A signal told us to stop."""
@@ -518,7 +518,7 @@ class Nowhere(Refuse):
 
 
 class LaptopFirst(Exception):
-    """--auto: the laptop granted its places before the helper did."""
+    """--auto: M5 granted its places before the helper did."""
 
 
 def helpers():
@@ -532,16 +532,16 @@ def helpers():
 
         def good(h):
             return isinstance(h, dict) and set(h) == set(MINI) and all(type(h[k]) is type(MINI[k]) for k in MINI) and \
-                re.fullmatch(r"\w[\w-]*", h["name"]) and h["name"] != "laptop" and re.fullmatch(r"[^\s-]\S*", h["ssh"]) and h["cores"] > 0 and h["gb"] > 0
+                re.fullmatch(r"\w[\w-]*", h["name"]) and h["name"] not in ("laptop", "M5") and re.fullmatch(r"[^\s-]\S*", h["ssh"]) and h["cores"] > 0 and h["gb"] > 0
         if not isinstance(found, list) or not found or not all(map(good, found)) or len({h["name"] for h in found}) < len(found):
             raise Refuse(f'{HELPERS} must be a list like [{{"name": "spare", "ssh": "user@host", "cores": 12, "gb": 16}}]: those four, '
-                         "whole numbers above 0, each name once and not \"laptop\"")
+                         "whole numbers above 0, each name once and not \"laptop\" or \"M5\"")
     return [h | {"there": "the Mini" if h["name"] == "mini" else h["name"],
                  "ssh": h["name"] == "mini" and os.environ.get("JOB_MINI") or h["ssh"]} for h in found]
 
 
 class Here:
-    """--auto's place in the laptop's queues, held by a small child so that waiting there and on a helper can go on together."""
+    """--auto's place in M5's queues, held by a small child so that waiting there and on a helper can go on together."""
 
     def __init__(self, job, k, booked):
         self.got, self.lock, owner = None, threading.Lock(), os.getpid()
@@ -573,7 +573,7 @@ class Here:
             if self.got is None and select.select([self.out], [], [], wait)[0]:
                 text = os.read(self.out, 16)
                 if not text:
-                    raise RuntimeError("job: the process queueing on the laptop died")
+                    raise RuntimeError("job: the process queueing on M5 died")
                 self.got = int(text)
             return self.got
 
@@ -586,7 +586,7 @@ class Here:
 
 class Remote:
     """One agent on a helper. ssh gets its own session, so Ctrl-C reaches only us, and its stdin closes when we die.
-    It is killed after `limit` seconds, or once the laptop grants --auto's place (`here`), so nothing below can block past either."""
+    It is killed after `limit` seconds, or once M5 grants --auto's place (`here`), so nothing below can block past either."""
 
     def __init__(self, helper, header, stdout=subprocess.PIPE, stderr=None, wait=8, compress=False, limit=None, here=None):
         ssh = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={wait}", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
@@ -693,7 +693,7 @@ def collect(root, sends, git):
 
 
 def place(root, rel, stage, seen, run):
-    """Put one file from the helper into the project: 'wrote', 'same', or the name it was saved under beside the laptop's."""
+    """Put one file from the helper into the project: 'wrote', 'same', or the name it was saved under beside M5's."""
     path = os.path.join(root, rel)
     up, dst = os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
 
@@ -786,7 +786,7 @@ def main(job, opts, cmd):
             except Refuse as e:
                 why = str(e)
                 if here.ready() is None:
-                    say(f"waiting for room on the laptop, not {away}: {why}")
+                    say(f"waiting for room on M5, not {away}: {why}")
             granted = here.ready(None)
         env = os.environ | {"JOB_CORES": str(granted), "JOB_GB": f"{gb or min(job.DEFAULT_GB, top):g}"}
         row = {"start": start, "cwd": os.getcwd(), "cmd": " ".join(cmd)[:300], "cores": granted, "gb": float(env["JOB_GB"]),
@@ -821,7 +821,7 @@ def best_first(job, o, those, facts):
 
 
 def overflow(job, o, cmd, here, those):
-    """--auto with the laptop full: race it against one helper, and the next only if that one failed before CMD's go.
+    """--auto with M5 full: race it against one helper, and the next only if that one failed before CMD's go.
     mini() raises Refuse only before the go, so CMD never starts twice. A single helper is not asked for its status first."""
     fit, whys = [], []
     for h in those:
@@ -838,7 +838,7 @@ def overflow(job, o, cmd, here, those):
         fit = best_first(job, o, fit, facts)
     for i, h in enumerate(fit):
         try:
-            return mini(job, o, cmd, here, "the laptop is full", h)
+            return mini(job, o, cmd, here, "M5 is full", h)
         except Nowhere:
             raise
         except Refuse as e:
@@ -869,7 +869,7 @@ def project(o, cmd, there):
     shown = [a.replace(os.getcwd(), cwd) for a in cmd]
     bad = outside(shown, root, cwd)
     if bad:
-        raise Nowhere(f"{bad} is a laptop path outside the project, so it is not on {there}. Put it in {root} (and --send it if git ignores it)")
+        raise Nowhere(f"{bad} is a path on M5 outside the project, so it is not on {there}. Put it in {root} (and --send it if git ignores it)")
     seen, files, left, links = collect(root, sends, git)
     total = sum(s[0] for s in seen.values())
     if total > MAX_SEND and not o["--big"]:
@@ -882,7 +882,7 @@ def project(o, cmd, there):
 
 
 def mini(job, o, cmd, here, why, helper):
-    """Run it on that helper and return the exit code. With `here` (--auto), raise LaptopFirst if the laptop grants first."""
+    """Run it on that helper and return the exit code. With `here` (--auto), raise LaptopFirst if M5 grants first."""
     k, gb, there = o["--cores"], o["--gb"], helper["there"]
     check_size(o, helper)
     cwd, root, back, shown, seen, files, left, total = project(o, cmd, there)
@@ -959,7 +959,7 @@ def mini(job, o, cmd, here, why, helper):
                 raise LaptopFirst  # the lost connection takes it out of the helper's queue
             if not waiting and time.time() - t0 > 4 and b"making its Python" not in tail:
                 waiting = True
-                say(f"waiting for {k} core{'s' * (k > 1)} and memory on {('either machine' if there == 'the Mini' else 'the laptop or ' + there) if here else there} (job --status)")
+                say(f"waiting for {k} core{'s' * (k > 1)} and memory on {('either machine' if there == 'the Mini' else 'M5 or ' + there) if here else there} (job --status)")
         r.unguard()
         if here and here.ready():
             raise LaptopFirst
@@ -1109,7 +1109,7 @@ def ask(those, here=None):
 
 
 def selftest(path):
-    """The rules, then whole runs against a pretend Mini in a temporary folder. Small: no load on the laptop."""
+    """The rules, then whole runs against a pretend Mini in a temporary folder. Small: no load on M5."""
     for p in (".git/x", ".env", ".env.local", "a/b.pem", "x.KEY", "id_rsa", "my_credentials.json", "secrets/a", "Token.txt", "oauth.json", ".oauth2.x",
               ".aws/config", ".kube/x", "a.p8", "x.keystore", "private-key.txt", ".pypirc", "prod.env.bak",
               ".vault_pass", "deploy_key", "prod.tfvars", "x.tfstate.backup", "db_pwd.txt", "keys.json", "cookies.txt", ".mcp.json"):
@@ -1134,7 +1134,7 @@ def selftest(path):
 
 
 class World:
-    """For the selftest: a project, a pretend Mini (a home folder with a small `dev` environment) and a laptop pool of 4 cores."""
+    """For the selftest: a project, a pretend Mini (a home folder with a small `dev` environment) and a pool of 4 cores for M5."""
 
     def __init__(self, path, d):
         self.path, self.d, self.home, self.proj, self.mark = path, d, f"{d}/mini", f"{d}/proj", f"minitest{os.getpid()}"
@@ -1195,7 +1195,7 @@ class World:
         return sorted(f for _, _, fs in os.walk(self.proj) for f in fs if ASIDE in f)
 
     def with_uv(self):
-        """The pretend Mini's PATH has no uv unless the laptop's happens to be in Homebrew."""
+        """The pretend Mini's PATH has no uv unless M5's happens to be in Homebrew."""
         for tools in glob.glob(f"{self.home}/mini_jobs/bin/*"):
             if not os.path.exists(f"{tools}/uv"):
                 os.symlink(os.path.realpath(shutil.which("uv")), f"{tools}/uv")
@@ -1313,7 +1313,7 @@ def no_reader(w):
 
 
 def laptop_frees(w):
-    """--auto takes the laptop as soon as it is free, also while it is still connecting or waiting to copy."""
+    """--auto takes M5 as soon as it is free, also while it is still connecting or waiting to copy."""
     w.go("--", "true")
     w.put("../bin/ssh", "#!/bin/sh\nexec sleep 60\n")
     os.chmod(f"{w.d}/bin/ssh", 0o755)
@@ -1366,14 +1366,14 @@ def hint(w):
 
 
 def half_missing(w):
-    """The laptop's half of --status needs nothing from this file."""
+    """M5's half of --status needs nothing from this file."""
     shutil.copy(w.path, f"{w.d}/job")
     text, as_json = (subprocess.run([f"{w.d}/job", "--status", *a], env=w.env, capture_output=True, text=True).stdout for a in ((), ("--json",)))
     assert "of 4 held" in text and "Mini: " in text and [m["reachable"] for m in json.loads(as_json)["machines"]] == [True, False], (text, as_json)
 
 
 def agent_dies(w):
-    """The Mini's side killed outright: the job there stops, and the laptop says so only once it has."""
+    """The Mini's side killed outright: the job there stops, and M5 says so only once it has."""
     p = w.start("--", "python3", "-c", NAP, w.mark + "agent")
     w.until(lambda: w.running(w.mark + "agent"))
     pid = subprocess.run(["pgrep", "-f", f"{w.home}/mini_jobs/bin/.*/job .*{w.mark}agent"], capture_output=True, text=True).stdout.split()[0]
@@ -1557,7 +1557,7 @@ def limits(w):
 
 
 def choosing(w):
-    """--auto with the laptop full: the first helper with room, one that is asleep or too small passed over; CMD starts once each time."""
+    """--auto with M5 full: the first helper with room, one that is asleep or too small passed over; CMD starts once each time."""
     n = Network(w)
     full = n.fill("laptop", "4")
     assert n.auto()[0] == "6"
@@ -1578,7 +1578,7 @@ def choosing(w):
     assert p.poll() is None and before == len(n.lines("starts")) == 6
     end(full)
     out, err = p.communicate(timeout=30)
-    assert out == "4\n" and "waiting for room on the laptop, not the helpers: old is unreachable; the Mini is unreachable" in err, (out, err)
+    assert out == "4\n" and "waiting for room on M5, not the helpers: old is unreachable; the Mini is unreachable" in err, (out, err)
     assert len(n.lines("starts")) == 7
     n.mark("old.asleep", "mini.asleep", on=False)
     n.mark("old.refuses", "mini.refuses")
@@ -1674,7 +1674,7 @@ def whole_runs(w):
     assert code == 7 and out.split("\n")[:4] == ["./.gitignore", "./a.txt", "./b.txt", "./big/data.csv"], (code, out, err)
     assert out.endswith("/tree/proj\none\n") and all(x in err for x in ("api_token.txt", ".env", "big/my.key", "sending 4 of 4")), (out, err)
     assert "running on the Mini (1 core, 4 GB): --mini asked" in err and "job: ran on the Mini: " in err.split("\n")[-2], err
-    # Only what changed is sent. New and changed files come back; a file the laptop changed or never sent is kept, deletions too.
+    # Only what changed is sent. New and changed files come back; a file M5 changed or never sent is kept, deletions too.
     put("a.txt", "two\n")
     script = "touch started; n=0; while [ $n -lt 15 ]; do n=$((n+1)); sleep 0.1; done; cat a.txt; echo new > sub/new.txt; echo mini > a.txt; echo mini > b.txt; mkdir -p out sub; " \
              "echo mini > out/old.csv; mkdir __pycache__; echo x > __pycache__/x; rm .gitignore started"
@@ -1718,16 +1718,16 @@ def whole_runs(w):
         rows = [json.loads(line) for line in f]
     assert all(r["machine"] == "mini" for r in rows) and [r["exit"] for r in rows][-3:] == [130, 143, CUT], rows
 
-    # Where --auto goes. The laptop has 4 cores here and the Mini 8.
+    # Where --auto goes. M5 has 4 cores here and the Mini 8.
     def auto(*args, **kw):
         code, out, err = go("--cores", "3", *args, "--", "sh", "-c", "echo $JOB_POOL_CORES", to="--auto", **kw)
         assert code == 0, err
         return out.strip(), err
     where, err = auto()
-    assert where == "4" and "running on the laptop (3 cores, 4 GB): it has room now" in err and "ran on the laptop" in err, err
+    assert where == "4" and "running on M5 (3 cores, 4 GB): it has room now" in err and "ran on M5" in err, err
     full = fill(None, "4")
     where, err = auto()
-    assert where == "8" and "running on the Mini (3 cores, 4 GB): the laptop is full" in err, err
+    assert where == "8" and "running on the Mini (3 cores, 4 GB): M5 is full" in err, err
     for kw, why in (({"JOB_TEST_AUTO_SEND": "1"}, "would have to be sent"), ({"JOB_TEST_MINI": "", "JOB_MINI": "nobody@localhost.invalid"}, "the Mini is unreachable")):
         put("c.txt", why)
         p = start("--", "sh", "-c", "echo $JOB_POOL_CORES", to="--auto", **kw)
@@ -1735,7 +1735,7 @@ def whole_runs(w):
         assert p.poll() is None
         full.terminate()
         out, err = p.communicate(timeout=30)
-        assert p.returncode == 0 and out == "4\n" and re.search("running on the laptop.*" + why, err), err
+        assert p.returncode == 0 and out == "4\n" and re.search("running on M5.*" + why, err), err
         full.wait()
         full = fill(None, "4")
     for first in (0, 1):  # both full: whichever frees first, and the other queue is left
